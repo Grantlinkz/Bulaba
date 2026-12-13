@@ -1,0 +1,83 @@
+# Documented APIs & Contracts - Bulaba (`profile-gated-assistant`)
+
+This document is the authoritative specification for all OpenAPI 3.1 AI Router / diagnostic HTTP contracts, fail-closed JSON schemas, `core-domain` port traits, and Tauri v2 IPC commands/events.
+
+> [!IMPORTANT]
+> **Continuous Doc API & OpenAPI 3.1 Updates**: This file and `api/openapi/openapi.yaml` MUST be updated on **every code change or addition**, regardless of how small the modification is, whenever any endpoint, AI Router schema, Tauri IPC command/event, port contract, or metric changes.
+
+---
+
+## 1. OpenAPI 3.1 Specification (`api/openapi/openapi.yaml`)
+
+The `ai-router` crate wraps localhost-bound offline models (`127.0.0.1` Ollama / LM Studio + local STT) and explicit-consent Cloud Mode providers (Deepgram / OpenAI Realtime STT + Gemini / GPT-4o / Claude) behind an **OpenAI-compatible `InferencePort`** and local diagnostic/health contract.
+
+### Operational & AI Router Endpoints (OpenAPI 3.1)
+
+| Method | Endpoint | Purpose | Mode / Scope |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/healthz` | Liveness check for local AI Router / mock server | Local / Test |
+| `GET` | `/ready` | Readiness check (verifies active Local/Cloud provider reachability & OS Keychain credential status) | Local / Test |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible multimodal inference endpoint (streaming & non-streaming) with strict JSON schema response format | Local (`127.0.0.1`) & Cloud (Opt-In) |
+| `POST` | `/v1/audio/transcriptions` | OpenAI-compatible STT transcription endpoint for 16 kHz PCM audio segments | Local (`127.0.0.1`) & Cloud (Opt-In) |
+
+---
+
+## 2. Fail-Closed AI Router & Domain Schema Contracts
+
+All AI responses parsed by `ai-router/src/contract/` use strict schema validation (`deny_unknown_fields` in Serde / `additionalProperties: false` in OpenAPI 3.1). Any malformed JSON, unknown field, or out-of-bounds coordinate triggers **fail-closed reversion to `Presenting.Manual`**.
+
+### `AssistantSuggestion` (Strict JSON Output from `ai-router`)
+- `suggestion_id` (`string`, UUID/ULID): Unique suggestion identifier for idempotency and audit correlation.
+- `mode` (`"manual_card" | "auto_action"`): Requested presentation mode (Target B rejects or ignores `"auto_action"` at compile time; Target A requires `Presenting.Auto` + capability token).
+- `talking_points` (`array<string>`): Concise spoken/visual bullet points for the operator.
+- `proposed_action` (`ProposedAction | null`): Optional automated action (e.g., `RequestClick` or `RequestType`), strictly validated by `ExecutionPolicyGate`.
+- `confidence` (`number`, `0.0..=1.0`): Model confidence score.
+- `trace_id` (`string`): Correlated trace identifier.
+
+### `ProposedAction`
+- `action_type` (`"click" | "type_text"`): Domain-level intent (`RequestClick` / `RequestType`) with zero OS mechanics.
+- `target_hint` (`string`): Semantic UIA/label hint for adapter preflight verification.
+- `normalized_coords` (`{ x: number, y: number } | null`): Normalized `[0.0, 1.0]` coordinates mapped by `adapters-windows` (`GetDpiForMonitor` + UIA + preflight `HWND` hit-test).
+- `text_payload` (`string | null`): Text to inject in `15–25` character batches after per-chunk foreground `HWND` verification.
+
+---
+
+## 3. Core Domain Port Traits (`crates/core-domain/src/ports/`)
+
+| Port Trait | Availability | Responsibility |
+| :--- | :--- | :--- |
+| `ScreenPort` | Target A & Target B | Captures frames into the 4-frame drop-oldest video ring with monotonic timestamps. |
+| `AudioPort` | Target A & Target B | Captures 16 kHz PCM audio into the 10s FIFO, emitting `AudioGapMarker` on overflow. |
+| `InferencePort` | Target A & Target B | Streams prompts/audio to `ai-router` with prompt-injection delimiters and fail-closed schema validation. |
+| `InputPort` | **Target A ONLY** (`#[cfg(feature = "profile-a-auto-capable")]`) | Executes preflight `HWND` hit-testing, 15–25 char chunked typing with 25–65 ms jitter, and `< 50 ms` panic abort. **Compiled out in Target B.** |
+
+---
+
+## 4. Tauri v2 IPC Commands & Events
+
+### Target A (`build-target-a`) & Shared Commands
+- `get_session_state` $\rightarrow$ Returns current FSM state (`Idle`, `Capturing`, `Inferring`, `Presenting.Manual`, `Presenting.Auto`, `Containment.Aborting`), active AI mode (`Local` | `Cloud`), and consent status.
+- `set_ai_mode(mode, consent_confirmed)` $\rightarrow$ Switches between `Local` (default) and `Cloud` (requires explicit opt-in + OS Keychain credential).
+- `trigger_capture()` $\rightarrow$ Hotkey-triggered capture-to-inference flow.
+- `panic_abort()` $\rightarrow$ Immediately flushes batch queue and reverts FSM to `Presenting.Manual` (`< 50 ms`).
+
+### Target A Exclusive Commands (`profile-a-auto-capable`)
+- `enable_auto_mode(capability_token, target_hwnd_allowlist)` $\rightarrow$ Transitions to `Presenting.Auto` only if UI toggle + OS accessibility/input permission + valid signed capability token all pass.
+
+### Tauri Events (Backend $\rightarrow$ UI)
+- `fsm://state-changed` — Emits sanitized FSM transitions and abort reasons.
+- `ai://suggestion-ready` — Emits validated `AssistantSuggestion` payloads to `ui/shared`.
+- `media://av-sync-status` — Emits `±250 ms` alignment health and `AudioGapMarker` notifications.
+
+---
+
+## 5. Observability Metrics & Structured Log Fields
+
+*(All logs are structured JSON; secrets, capability tokens, API keys, and raw transcript PII are strictly redacted.)*
+
+- `bulaba_capture_to_present_ms` (Histogram: `mode="local|cloud"`, `trigger="hotkey|vad"`) — Target `p95 < 1200 ms` (Cloud), `< 2500 ms` (Local), `< 1800 ms` (VAD).
+- `bulaba_panic_abort_latency_ms` (Histogram) — Target `< 50 ms`.
+- `bulaba_dpi_targeting_error_px` (Histogram) — Target `< 3 px`.
+- `bulaba_av_sync_drift_ms` (Gauge) — Target `[-250, +250] ms`.
+- `bulaba_buffer_overflow_total{buffer="video_ring|audio_fifo"}` (Counter).
+- `bulaba_containment_aborts_total{reason="panic_hotkey|hwnd_mismatch|invalid_token|schema_fail"}` (Counter).
