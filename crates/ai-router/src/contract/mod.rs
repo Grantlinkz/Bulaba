@@ -184,6 +184,70 @@ pub struct ChatCompletionResponse {
     pub trace_id: String,
 }
 
+/// Provider-compatible DTO for `/v1/chat/completions` that accepts standard OpenAI
+/// fields (`created`, `object`, `usage`, etc.) without requiring `trace_id`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderAssistantMessage {
+    pub role: ChatRole,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+/// Provider-compatible choice DTO for `/v1/chat/completions`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderChatCompletionChoice {
+    pub index: u32,
+    pub message: ProviderAssistantMessage,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+/// Provider-compatible response envelope for `/v1/chat/completions`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderChatCompletionResponse {
+    pub id: String,
+    pub model: String,
+    pub choices: Vec<ProviderChatCompletionChoice>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+}
+
+impl ProviderChatCompletionResponse {
+    /// Maps a provider response envelope into the strict [`ChatCompletionResponse`] contract,
+    /// populating `trace_id` from the router request when omitted by the provider.
+    pub fn into_contract(self, router_trace_id: &str) -> Result<ChatCompletionResponse, DomainError> {
+        let choices = self
+            .choices
+            .into_iter()
+            .map(|c| {
+                let content = c.message.content.ok_or_else(|| {
+                    DomainError::SchemaValidation(
+                        "provider completion choice missing message.content".to_string(),
+                    )
+                })?;
+                Ok(ChatCompletionChoice {
+                    index: c.index,
+                    message: AssistantMessage {
+                        role: c.message.role,
+                        content,
+                    },
+                    finish_reason: c.finish_reason.unwrap_or_else(|| "stop".to_string()),
+                })
+            })
+            .collect::<Result<Vec<_>, DomainError>>()?;
+
+        Ok(ChatCompletionResponse {
+            id: self.id,
+            model: self.model,
+            choices,
+            trace_id: self
+                .trace_id
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| router_trace_id.to_string()),
+        })
+    }
+}
+
 /// Streaming SSE delta payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +325,80 @@ pub struct AudioTranscriptionResponse {
     pub trace_id: String,
 }
 
+/// Provider-compatible DTO for `/v1/audio/transcriptions` accepting OpenAI's text-only
+/// response without requiring `trace_id` or `duration_ms`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProviderAudioTranscriptionResponse {
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+impl ProviderAudioTranscriptionResponse {
+    /// Normalizes the provider transcription JSON into [`AudioTranscriptionResponse`],
+    /// populating `trace_id` from the request and deriving `duration_ms` from audio metadata
+    /// (16 kHz, 16-bit mono PCM = 32 bytes/ms) when omitted by the provider.
+    #[must_use]
+    pub fn into_contract(
+        self,
+        router_trace_id: &str,
+        pcm_bytes_len: usize,
+    ) -> AudioTranscriptionResponse {
+        let derived_ms = ((pcm_bytes_len as u64).saturating_mul(1000)) / 32_000;
+        let duration_ms = self
+            .duration_ms
+            .or_else(|| {
+                self.duration
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .map(|d| (d * 1000.0).round() as u64)
+            })
+            .unwrap_or(derived_ms);
+
+        AudioTranscriptionResponse {
+            text: self.text,
+            language: self.language,
+            duration_ms,
+            trace_id: router_trace_id.to_string(),
+        }
+    }
+}
+
+/// Encodes raw 16-bit little-endian mono PCM bytes into a standard RIFF/WAVE container.
+pub fn encode_pcm16_mono_wav(
+    pcm_bytes: &[u8],
+    sample_rate_hz: u32,
+) -> Result<Vec<u8>, DomainError> {
+    let data_len = u32::try_from(pcm_bytes.len())
+        .map_err(|_| DomainError::PortError("audio payload exceeds WAV 4 GiB limit".to_string()))?;
+    let riff_chunk_size = 36u32
+        .checked_add(data_len)
+        .ok_or_else(|| DomainError::PortError("audio payload exceeds WAV RIFF size".to_string()))?;
+    let byte_rate = sample_rate_hz
+        .checked_mul(2)
+        .ok_or_else(|| DomainError::PortError("invalid WAV sample rate".to_string()))?;
+
+    let mut wav = Vec::with_capacity(44 + pcm_bytes.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_chunk_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // AudioFormat = 1 (PCM)
+    wav.extend_from_slice(&1u16.to_le_bytes()); // NumChannels = 1 (mono)
+    wav.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // BlockAlign = 2 bytes/sample
+    wav.extend_from_slice(&16u16.to_le_bytes()); // BitsPerSample = 16
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm_bytes);
+    Ok(wav)
+}
+
 /// Parses raw JSON text from `choices[0].message.content` (or accumulated SSE chunks)
 /// into [`AssistantSuggestion`] with strict `#[serde(deny_unknown_fields)]` and `.validate()`.
 ///
@@ -292,6 +430,51 @@ pub fn extract_suggestion_from_response(
     parse_assistant_suggestion_fail_closed(&first.message.content)
 }
 
+/// Provider-compatible streaming SSE chunk DTO (accepts extra OpenAI fields).
+#[derive(Debug, Clone, Deserialize)]
+struct ProviderChatCompletionChunk {
+    id: String,
+    model: String,
+    choices: Vec<ProviderChatCompletionChunkChoice>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ProviderChatCompletionChunkChoice {
+    index: u32,
+    delta: ProviderChatDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ProviderChatDelta {
+    #[serde(default)]
+    role: Option<ChatRole>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+impl From<ProviderChatCompletionChunk> for ChatCompletionChunk {
+    fn from(chunk: ProviderChatCompletionChunk) -> Self {
+        Self {
+            id: chunk.id,
+            model: chunk.model,
+            choices: chunk
+                .choices
+                .into_iter()
+                .map(|c| ChatCompletionChunkChoice {
+                    index: c.index,
+                    delta: ChatDelta {
+                        role: c.delta.role,
+                        content: c.delta.content,
+                    },
+                    finish_reason: c.finish_reason,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Parses a single SSE `data:` line into [`SseEvent`]. Returns `Ok(None)` for comments/blank lines.
 pub fn parse_sse_line(line: &str) -> Result<Option<SseEvent>, DomainError> {
     let trimmed = line.trim();
@@ -307,10 +490,10 @@ pub fn parse_sse_line(line: &str) -> Result<Option<SseEvent>, DomainError> {
         return Ok(Some(SseEvent::Done));
     }
 
-    let chunk: ChatCompletionChunk = serde_json::from_str(payload).map_err(|err| {
+    let chunk: ProviderChatCompletionChunk = serde_json::from_str(payload).map_err(|err| {
         DomainError::SchemaValidation(format!("invalid SSE chat completion chunk: {err}"))
     })?;
-    Ok(Some(SseEvent::Chunk(chunk)))
+    Ok(Some(SseEvent::Chunk(chunk.into())))
 }
 
 #[cfg(test)]

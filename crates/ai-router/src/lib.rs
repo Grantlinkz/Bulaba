@@ -111,7 +111,15 @@ pub struct AiRouter {
     cloud: Option<CloudClient>,
     credentials: Arc<dyn CredentialProvider>,
     cancel_tx: watch::Sender<bool>,
-    runtime: Runtime,
+    runtime: Option<Runtime>,
+}
+
+impl Drop for AiRouter {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl AiRouter {
@@ -124,6 +132,7 @@ impl AiRouter {
         let http = Client::builder()
             .connect_timeout(config.connect_timeout)
             .pool_max_idle_per_host(config.pool_max_idle_per_host)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| DomainError::PortError(format!("failed to build HTTP client: {err}")))?;
 
@@ -150,7 +159,7 @@ impl AiRouter {
             cloud,
             credentials,
             cancel_tx,
-            runtime,
+            runtime: Some(runtime),
         })
     }
 
@@ -219,7 +228,9 @@ impl AiRouter {
                     .await;
 
                 match local_res {
-                    Ok(suggestion) => Ok(suggestion),
+                    Ok(suggestion) => {
+                        enforce_talking_points_cap(suggestion, request.route.max_talking_points)
+                    }
                     Err(
                         err @ (DomainError::SchemaValidation(_)
                         | DomainError::AutoCapabilityDisabled),
@@ -238,7 +249,7 @@ impl AiRouter {
                                     "local provider failed; executing consented failover to cloud"
                                 );
                                 let cloud_req = self.build_chat_request(request, AiMode::Cloud);
-                                return cloud
+                                let suggestion = cloud
                                     .chat_completions(
                                         self.config.cloud_consent_confirmed,
                                         self.credentials.as_ref(),
@@ -247,7 +258,11 @@ impl AiRouter {
                                         &request.trace_id,
                                         cancel_rx,
                                     )
-                                    .await;
+                                    .await?;
+                                return enforce_talking_points_cap(
+                                    suggestion,
+                                    request.route.max_talking_points,
+                                );
                             }
                         }
                         Err(local_err)
@@ -262,7 +277,7 @@ impl AiRouter {
                     DomainError::PortError("cloud provider is not configured".to_string())
                 })?;
                 let cloud_req = self.build_chat_request(request, AiMode::Cloud);
-                cloud
+                let suggestion = cloud
                     .chat_completions(
                         self.config.cloud_consent_confirmed,
                         self.credentials.as_ref(),
@@ -271,7 +286,8 @@ impl AiRouter {
                         &request.trace_id,
                         cancel_rx,
                     )
-                    .await
+                    .await?;
+                enforce_talking_points_cap(suggestion, request.route.max_talking_points)
             }
         }
     }
@@ -424,13 +440,17 @@ impl InferencePort for AiRouter {
         let req_cloned = request.clone();
         let (tx, rx) = std::sync::mpsc::channel();
 
+        let rt = self.runtime.as_ref().ok_or_else(|| {
+            DomainError::PortError("ai-router runtime has already been shut down".to_string())
+        })?;
+
         // Spawn onto the router's dedicated multi-thread runtime? Since `infer_async` borrows
-        // `&self`, we drive it on `self.runtime` directly when not already on a Tokio thread,
+        // `&self`, we drive it on `rt` directly when not already on a Tokio thread,
         // or via `std::thread::scope` when inside a Tokio runtime to avoid nested `block_on` panics.
         if tokio::runtime::Handle::try_current().is_ok() {
             std::thread::scope(|s| {
                 s.spawn(|| {
-                    let res = self.runtime.block_on(self.infer_async(&req_cloned));
+                    let res = rt.block_on(self.infer_async(&req_cloned));
                     let _ = tx.send(res);
                 });
             });
@@ -438,7 +458,21 @@ impl InferencePort for AiRouter {
                 DomainError::PortError("ai-router sync/async bridge channel closed".to_string())
             })?
         } else {
-            self.runtime.block_on(self.infer_async(&req_cloned))
+            rt.block_on(self.infer_async(&req_cloned))
         }
     }
+}
+
+fn enforce_talking_points_cap(
+    suggestion: AssistantSuggestion,
+    max_talking_points: usize,
+) -> Result<AssistantSuggestion, DomainError> {
+    if suggestion.talking_points.len() > max_talking_points {
+        return Err(DomainError::SchemaValidation(format!(
+            "talking_points count {} exceeds route max_talking_points {}",
+            suggestion.talking_points.len(),
+            max_talking_points
+        )));
+    }
+    Ok(suggestion)
 }

@@ -14,10 +14,14 @@ use reqwest::{multipart, Client};
 use tokio::sync::watch;
 
 use crate::contract::{
-    extract_suggestion_from_response, AudioTranscriptionResponse, ChatCompletionRequest,
-    ChatCompletionResponse, ReadyResponse,
+    encode_pcm16_mono_wav, extract_suggestion_from_response, AudioTranscriptionResponse,
+    ChatCompletionRequest, ProviderAudioTranscriptionResponse, ProviderChatCompletionResponse,
+    ReadyResponse,
 };
-use crate::local::{accumulate_sse_suggestion, map_http_error};
+use crate::local::{
+    accumulate_sse_suggestion, map_http_error, map_http_error_with_cancel,
+    read_body_bytes_with_cancel,
+};
 use crate::security::validate_cloud_url;
 use crate::CredentialProvider;
 
@@ -99,6 +103,7 @@ impl CloudClient {
     ) -> Result<ReadyResponse, DomainError> {
         let has_key = credentials
             .get_secret(&self.config.credential_key)?
+            .filter(|s| !s.trim().is_empty())
             .is_some();
 
         if !has_key {
@@ -192,16 +197,19 @@ impl CloudClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_http_error(status, resp).await);
+            return Err(map_http_error_with_cancel(status, resp, cancel_rx).await);
         }
 
         if is_streaming {
             accumulate_sse_suggestion(resp, cancel_rx).await
         } else {
-            let parsed: ChatCompletionResponse = resp.json().await.map_err(|err| {
-                DomainError::SchemaValidation(format!("invalid cloud completion JSON: {err}"))
-            })?;
-            extract_suggestion_from_response(&parsed)
+            let body = read_body_bytes_with_cancel(resp, cancel_rx, "cloud completion").await?;
+            let parsed: ProviderChatCompletionResponse =
+                serde_json::from_slice(&body).map_err(|err| {
+                    DomainError::SchemaValidation(format!("invalid cloud completion JSON: {err}"))
+                })?;
+            let contract_resp = parsed.into_contract(request_id)?;
+            extract_suggestion_from_response(&contract_resp)
         }
     }
 
@@ -230,9 +238,10 @@ impl CloudClient {
             })?;
 
         let url = self.endpoint("/v1/audio/transcriptions")?;
-        let file_part = multipart::Part::bytes(pcm_bytes.to_vec())
-            .file_name("audio.pcm")
-            .mime_str("application/octet-stream")
+        let wav_bytes = encode_pcm16_mono_wav(pcm_bytes, 16_000)?;
+        let file_part = multipart::Part::bytes(wav_bytes)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
             .map_err(|err| DomainError::PortError(format!("invalid audio mime: {err}")))?;
 
         let mut form = multipart::Form::new()
@@ -271,8 +280,9 @@ impl CloudClient {
             return Err(map_http_error(status, resp).await);
         }
 
-        resp.json::<AudioTranscriptionResponse>()
-            .await
-            .map_err(|err| DomainError::SchemaValidation(format!("invalid cloud STT JSON: {err}")))
+        let parsed: ProviderAudioTranscriptionResponse = resp.json().await.map_err(|err| {
+            DomainError::SchemaValidation(format!("invalid cloud STT JSON: {err}"))
+        })?;
+        Ok(parsed.into_contract(request_id, pcm_bytes.len()))
     }
 }

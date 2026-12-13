@@ -112,9 +112,9 @@ pub fn wrap_untrusted_transcript(raw_transcript: &str, max_chars: usize) -> Stri
 
 fn neutralize_delimiters(input: &str) -> String {
     input
+        .replace('\0', "")
         .replace("<<<", "< < <")
         .replace(">>>", "> > >")
-        .replace('\0', "")
 }
 
 /// Truncates a string to at most `max_chars` Unicode scalar values without splitting UTF-8.

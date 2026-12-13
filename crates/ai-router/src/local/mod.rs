@@ -9,9 +9,10 @@ use reqwest::{multipart, Client, StatusCode};
 use tokio::sync::watch;
 
 use crate::contract::{
-    extract_suggestion_from_response, parse_assistant_suggestion_fail_closed, parse_sse_line,
-    AudioTranscriptionResponse, ChatCompletionRequest, ChatCompletionResponse, ErrorResponse,
-    HealthzResponse, ReadyResponse, SseEvent,
+    encode_pcm16_mono_wav, extract_suggestion_from_response,
+    parse_assistant_suggestion_fail_closed, parse_sse_line, AudioTranscriptionResponse,
+    ChatCompletionRequest, ErrorResponse, HealthzResponse, ProviderAudioTranscriptionResponse,
+    ProviderChatCompletionResponse, ReadyResponse, SseEvent,
 };
 use crate::security::{redact_pii_and_secrets, validate_loopback_url};
 
@@ -159,20 +160,23 @@ impl LocalClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_http_error(status, resp).await);
+            return Err(map_http_error_with_cancel(status, resp, cancel_rx).await);
         }
 
         if is_streaming {
             accumulate_sse_suggestion(resp, cancel_rx).await
         } else {
-            let parsed: ChatCompletionResponse = resp.json().await.map_err(|err| {
-                DomainError::SchemaValidation(format!("invalid local completion JSON: {err}"))
-            })?;
-            extract_suggestion_from_response(&parsed)
+            let body = read_body_bytes_with_cancel(resp, cancel_rx, "local completion").await?;
+            let parsed: ProviderChatCompletionResponse =
+                serde_json::from_slice(&body).map_err(|err| {
+                    DomainError::SchemaValidation(format!("invalid local completion JSON: {err}"))
+                })?;
+            let contract_resp = parsed.into_contract(request_id)?;
+            extract_suggestion_from_response(&contract_resp)
         }
     }
 
-    /// Invokes `POST /v1/audio/transcriptions` with 16 kHz mono PCM audio bytes.
+    /// Invokes `POST /v1/audio/transcriptions` with 16 kHz mono PCM audio bytes (wrapped as WAV).
     pub async fn transcribe_audio(
         &self,
         pcm_bytes: &[u8],
@@ -182,9 +186,10 @@ impl LocalClient {
         bearer_token: Option<&str>,
     ) -> Result<AudioTranscriptionResponse, DomainError> {
         let url = self.endpoint("/v1/audio/transcriptions")?;
-        let file_part = multipart::Part::bytes(pcm_bytes.to_vec())
-            .file_name("audio.pcm")
-            .mime_str("application/octet-stream")
+        let wav_bytes = encode_pcm16_mono_wav(pcm_bytes, 16_000)?;
+        let file_part = multipart::Part::bytes(wav_bytes)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
             .map_err(|err| DomainError::PortError(format!("invalid audio mime: {err}")))?;
 
         let mut form = multipart::Form::new()
@@ -227,10 +232,40 @@ impl LocalClient {
             return Err(map_http_error(status, resp).await);
         }
 
-        resp.json::<AudioTranscriptionResponse>()
-            .await
-            .map_err(|err| DomainError::SchemaValidation(format!("invalid local STT JSON: {err}")))
+        let parsed: ProviderAudioTranscriptionResponse = resp.json().await.map_err(|err| {
+            DomainError::SchemaValidation(format!("invalid local STT JSON: {err}"))
+        })?;
+        Ok(parsed.into_contract(request_id, pcm_bytes.len()))
     }
+}
+
+pub(crate) async fn read_body_bytes_with_cancel(
+    resp: reqwest::Response,
+    mut cancel_rx: watch::Receiver<bool>,
+    context: &str,
+) -> Result<Vec<u8>, DomainError> {
+    if *cancel_rx.borrow() {
+        return Err(DomainError::PortError(format!(
+            "{context} cancelled before reading response body"
+        )));
+    }
+
+    let bytes = tokio::select! {
+        _ = cancel_rx.changed() => {
+            return Err(DomainError::PortError(format!(
+                "{context} cancelled while reading response body"
+            )));
+        }
+        res = resp.bytes() => {
+            res.map_err(|err| DomainError::PortError(format!("{context} body read failed: {err}")))?
+        }
+    };
+
+    if *cancel_rx.borrow() {
+        return Err(DomainError::PortError(format!("{context} cancelled")));
+    }
+
+    Ok(bytes.to_vec())
 }
 
 pub(crate) async fn accumulate_sse_suggestion(
@@ -238,11 +273,17 @@ pub(crate) async fn accumulate_sse_suggestion(
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<AssistantSuggestion, DomainError> {
     let mut stream = resp.bytes_stream();
-    let mut line_buf = String::new();
+    let mut byte_buf: Vec<u8> = Vec::new();
     let mut content_acc = String::new();
     let mut saw_done = false;
 
     loop {
+        if *cancel_rx.borrow() {
+            return Err(DomainError::PortError(
+                "streaming inference cancelled".to_string(),
+            ));
+        }
+
         let chunk_opt = tokio::select! {
             _ = cancel_rx.changed() => {
                 return Err(DomainError::PortError("streaming inference cancelled".to_string()));
@@ -256,15 +297,15 @@ pub(crate) async fn accumulate_sse_suggestion(
 
         let bytes = chunk_res
             .map_err(|err| DomainError::PortError(format!("SSE stream read error: {err}")))?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|err| DomainError::SchemaValidation(format!("non-UTF8 SSE chunk: {err}")))?;
-        line_buf.push_str(text);
+        byte_buf.extend_from_slice(&bytes);
 
-        while let Some(newline_idx) = line_buf.find('\n') {
-            let line = line_buf[..newline_idx].to_string();
-            line_buf.drain(..=newline_idx);
+        while let Some(newline_idx) = byte_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = byte_buf.drain(..=newline_idx).collect();
+            let line = std::str::from_utf8(&line_bytes).map_err(|err| {
+                DomainError::SchemaValidation(format!("non-UTF8 SSE line: {err}"))
+            })?;
 
-            if let Some(event) = parse_sse_line(&line)? {
+            if let Some(event) = parse_sse_line(line)? {
                 match event {
                     SseEvent::Chunk(chunk) => {
                         if let Some(choice) = chunk.choices.first() {
@@ -286,11 +327,22 @@ pub(crate) async fn accumulate_sse_suggestion(
         }
     }
 
-    if !saw_done && !line_buf.trim().is_empty() {
-        if let Some(SseEvent::Chunk(chunk)) = parse_sse_line(&line_buf)? {
-            if let Some(choice) = chunk.choices.first() {
-                if let Some(delta) = &choice.delta.content {
-                    content_acc.push_str(delta);
+    if *cancel_rx.borrow() {
+        return Err(DomainError::PortError(
+            "streaming inference cancelled".to_string(),
+        ));
+    }
+
+    if !saw_done && !byte_buf.is_empty() {
+        let trailing = std::str::from_utf8(&byte_buf).map_err(|err| {
+            DomainError::SchemaValidation(format!("non-UTF8 trailing SSE data: {err}"))
+        })?;
+        if !trailing.trim().is_empty() {
+            if let Some(SseEvent::Chunk(chunk)) = parse_sse_line(trailing)? {
+                if let Some(choice) = chunk.choices.first() {
+                    if let Some(delta) = &choice.delta.content {
+                        content_acc.push_str(delta);
+                    }
                 }
             }
         }
@@ -299,12 +351,30 @@ pub(crate) async fn accumulate_sse_suggestion(
     parse_assistant_suggestion_fail_closed(&content_acc)
 }
 
+pub(crate) async fn map_http_error_with_cancel(
+    status: StatusCode,
+    resp: reqwest::Response,
+    cancel_rx: watch::Receiver<bool>,
+) -> DomainError {
+    match read_body_bytes_with_cancel(resp, cancel_rx, "HTTP error response").await {
+        Ok(bytes) => {
+            let body_text = String::from_utf8_lossy(&bytes).into_owned();
+            map_http_error_body(status, &body_text)
+        }
+        Err(cancel_err) => cancel_err,
+    }
+}
+
 pub(crate) async fn map_http_error(status: StatusCode, resp: reqwest::Response) -> DomainError {
     let body_text = resp.text().await.unwrap_or_default();
-    let redacted = redact_pii_and_secrets(&body_text);
+    map_http_error_body(status, &body_text)
+}
+
+fn map_http_error_body(status: StatusCode, body_text: &str) -> DomainError {
+    let redacted = redact_pii_and_secrets(body_text);
 
     if status == StatusCode::UNPROCESSABLE_ENTITY {
-        if let Ok(err_dto) = serde_json::from_str::<ErrorResponse>(&body_text) {
+        if let Ok(err_dto) = serde_json::from_str::<ErrorResponse>(body_text) {
             return DomainError::SchemaValidation(redact_pii_and_secrets(&err_dto.message));
         }
         return DomainError::SchemaValidation(format!("upstream 422 schema failure: {redacted}"));

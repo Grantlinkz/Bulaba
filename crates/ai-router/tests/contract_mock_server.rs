@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use ai_router::cloud::{CloudProviderConfig, CloudProviderKind};
 use ai_router::contract::{
-    AssistantMessage, AudioTranscriptionResponse, ChatCompletionChoice, ChatCompletionRequest,
-    ChatCompletionResponse, ChatRole, ErrorResponse, HealthzResponse, ReadyResponse,
+    AssistantMessage, AudioTranscriptionResponse, ChatCompletionChoice, ChatCompletionResponse,
+    ChatRole, ErrorResponse, HealthzResponse, ReadyResponse,
 };
 use ai_router::local::LocalProviderConfig;
 use ai_router::security::{OCR_DELIMITER_END, OCR_DELIMITER_START, TRANSCRIPT_DELIMITER_END};
@@ -233,8 +233,11 @@ async fn handle_transcriptions(
     let mut audio_len = 0usize;
     while let Some(field) = multipart.next_field().await.expect("multipart field") {
         if field.name() == Some("file") {
+            assert_eq!(field.file_name(), Some("audio.wav"));
+            assert_eq!(field.content_type(), Some("audio/wav"));
             let bytes = field.bytes().await.expect("file bytes");
-            audio_len = bytes.len();
+            assert!(bytes.starts_with(b"RIFF") && bytes.len() >= 44 && &bytes[8..12] == b"WAVE");
+            audio_len = bytes.len() - 44;
         }
     }
     let trace_id = headers
@@ -318,7 +321,7 @@ async fn healthz_ready_and_local_completion_contract() {
         ..AiRouterConfig::default()
     };
 
-    let mut router = AiRouter::new(config, Arc::new(NullCredentialProvider)).expect("router init");
+    let router = AiRouter::new(config, Arc::new(NullCredentialProvider)).expect("router init");
     let health = router.healthz().await.expect("healthz");
     assert_eq!(health.status, "ok");
 
@@ -326,8 +329,16 @@ async fn healthz_ready_and_local_completion_contract() {
     assert!(ready.ready);
     assert_eq!(ready.active_provider, "mock-ollama");
 
-    // Calling sync `InferencePort::infer` from inside an async Tokio test must NOT panic.
-    let suggestion = router.infer(&sample_request(AiMode::Local)).expect("infer");
+    // Calling sync `InferencePort::infer` via `spawn_blocking` keeps the current_thread
+    // mock server responsive while exercising the synchronous `InferencePort` bridge.
+    let req = sample_request(AiMode::Local);
+    let (_router, infer_res) = tokio::task::spawn_blocking(move || {
+        let res = router.infer(&req);
+        (router, res)
+    })
+    .await
+    .expect("spawn_blocking infer");
+    let suggestion = infer_res.expect("infer");
     assert_eq!(suggestion.mode, PresentationMode::ManualCard);
 
     let reqs = captured.lock().expect("captured lock");
