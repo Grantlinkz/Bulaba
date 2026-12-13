@@ -66,8 +66,21 @@ pub enum DomainError {
     #[error("port adapter error: {0}")]
     PortError(String),
 
+    #[error("input adapter failure during {operation}: {message}")]
+    BatchAdapterFailure {
+        operation: String,
+        message: String,
+        flush_error: Option<String>,
+    },
+
     #[error("containment abort triggered: {0:?}")]
     ContainmentAbort(AbortReason),
+
+    #[error("containment abort triggered ({reason:?}) with flush error: {flush_error}")]
+    ContainmentAbortWithFlushError {
+        reason: AbortReason,
+        flush_error: String,
+    },
 }
 
 /// Snapshot of core-domain observability counters.

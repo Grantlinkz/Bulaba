@@ -51,7 +51,7 @@ proptest! {
             let outcome = fifo.push_samples(i as u64 * 20, chunk);
             prop_assert!(fifo.len() <= capacity);
 
-            if !chunk.is_empty() && (chunk.len() >= capacity || pre_len + chunk.len() > capacity) {
+            if !chunk.is_empty() && pre_len + chunk.len() > capacity {
                 total_overflows += 1;
                 prop_assert!(outcome.gap_marker.is_some());
             } else {

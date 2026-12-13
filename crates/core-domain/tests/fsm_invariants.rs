@@ -3,7 +3,7 @@
 use core_domain::buffers::{AudioFifoBuffer, VideoFrame, VideoRingBuffer};
 use core_domain::clock::{AvAligner, AvSyncStatus, MonotonicClock};
 use core_domain::fsm::{FsmEvent, FsmState, PresentingMode, SessionFsm};
-use core_domain::policy::{CapabilityTokenClaims, ExecutionPolicyGate, StatefulBatchDispatcher};
+use core_domain::policy::{CapabilityTokenClaims, ExecutionPolicyGate};
 use core_domain::ports::{
     ActionType, AiMode, AssistantSuggestion, AudioPort, InferencePort, InferenceRequest,
     NormalizedCoords, PresentationMode, ProposedAction, ScreenPort, TokenVerifier,
@@ -12,7 +12,7 @@ use core_domain::router::{Persona, PromptRouter};
 use core_domain::{AbortReason, DomainError};
 
 #[cfg(feature = "profile-a-auto-capable")]
-use core_domain::policy::BatchStepOutcome;
+use core_domain::policy::{BatchDispatchError, BatchStepOutcome, StatefulBatchDispatcher};
 #[cfg(feature = "profile-a-auto-capable")]
 use core_domain::ports::InputPort;
 
@@ -394,8 +394,8 @@ mod target_a_auto_tests {
         };
 
         // Chunk 1 succeeds
-        let step1 = dispatcher
-            .dispatch_next(fsm.policy_gate_mut(), &mut input, &clock)
+        let step1 = fsm
+            .dispatch_next_batch_chunk(&mut dispatcher, &mut input, &clock)
             .unwrap();
         assert!(matches!(
             step1,
@@ -406,15 +406,280 @@ mod target_a_auto_tests {
         ));
         assert_eq!(input.sent_chunks.len(), 1);
 
-        // Chunk 2 sees foreground HWND changed to 0x9999 -> aborts BEFORE sending chunk 2!
-        let step2 = dispatcher
-            .dispatch_next(fsm.policy_gate_mut(), &mut input, &clock)
+        // Chunk 2 sees foreground HWND changed to 0x9999 -> aborts BEFORE sending chunk 2
+        // and transitions FSM into Containment.Aborting(HwndMismatch)!
+        let step2 = fsm
+            .dispatch_next_batch_chunk(&mut dispatcher, &mut input, &clock)
             .unwrap_err();
-        assert_eq!(step2, AbortReason::HwndMismatch);
+        assert_eq!(step2.abort_reason(), Some(AbortReason::HwndMismatch));
+        assert_eq!(
+            fsm.state(),
+            FsmState::ContainmentAborting {
+                reason: AbortReason::HwndMismatch
+            }
+        );
         assert!(input.flushed);
         assert_eq!(input.sent_chunks.len(), 1);
         assert_eq!(dispatcher.remaining_chunks(), 0);
         assert_eq!(dispatcher.dispatched_chars(), 25);
+
+        // Subsequent calls preserve terminal abort rather than returning Completed.
+        let step3 = dispatcher
+            .dispatch_next(fsm.policy_gate_mut(), &mut input, &clock)
+            .unwrap_err();
+        assert_eq!(step3.abort_reason(), Some(AbortReason::HwndMismatch));
+    }
+
+    #[test]
+    fn trigger_capture_from_auto_revokes_claims_and_panic_invalidates_pending_batch() {
+        let verifier = FakeTokenVerifier {
+            valid_token: "tok-1".to_string(),
+            claims: CapabilityTokenClaims {
+                session_id: "sess-a".to_string(),
+                issued_at_ms: 100,
+                expires_at_ms: 10_000,
+                hwnd_allowlist: vec![0x1111, 0x2222],
+                nonce: "nonce-1".to_string(),
+            },
+        };
+        let clock = FakeClock { now_ms: 500 };
+
+        let mut fsm = SessionFsm::new("sess-a");
+        fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
+            .unwrap();
+        fsm.apply(FsmEvent::TriggerCapture, None).unwrap();
+        fsm.apply(FsmEvent::CaptureCompleted, None).unwrap();
+        fsm.apply(
+            FsmEvent::InferenceCompleted {
+                suggestion: valid_manual_suggestion(),
+            },
+            None,
+        )
+        .unwrap();
+        fsm.apply(
+            FsmEvent::RequestAutoMode {
+                ui_toggle: true,
+                os_permission_ok: true,
+                raw_token: "tok-1".to_string(),
+                now_ms: 500,
+            },
+            Some(&verifier),
+        )
+        .unwrap();
+        assert!(fsm.policy_gate().active_claims().is_some());
+
+        // TriggerCapture from Auto must revoke active claims.
+        fsm.apply(FsmEvent::TriggerCapture, None).unwrap();
+        assert!(fsm.policy_gate().active_claims().is_none());
+
+        // Re-promote with a fresh token, start a batch, then PanicAbort.
+        let verifier2 = FakeTokenVerifier {
+            valid_token: "tok-2".to_string(),
+            claims: CapabilityTokenClaims {
+                session_id: "sess-a".to_string(),
+                issued_at_ms: 600,
+                expires_at_ms: 10_000,
+                hwnd_allowlist: vec![0x1111, 0x2222],
+                nonce: "nonce-2".to_string(),
+            },
+        };
+        fsm.apply(FsmEvent::CaptureCompleted, None).unwrap();
+        fsm.apply(
+            FsmEvent::InferenceCompleted {
+                suggestion: valid_manual_suggestion(),
+            },
+            None,
+        )
+        .unwrap();
+        fsm.apply(
+            FsmEvent::RequestAutoMode {
+                ui_toggle: true,
+                os_permission_ok: true,
+                raw_token: "tok-2".to_string(),
+                now_ms: 700,
+            },
+            Some(&verifier2),
+        )
+        .unwrap();
+
+        let mut old_batch =
+            StatefulBatchDispatcher::new_for_gate("abcdefghijklmnopqrstuvwxyz1234", fsm.policy_gate())
+                .unwrap();
+        let mut input = FakeInputPort {
+            foreground_sequence: vec![0x1111, 0x1111],
+            idx: 0,
+            sent_chunks: Vec::new(),
+            flushed: false,
+        };
+        assert!(fsm
+            .dispatch_next_batch_chunk(&mut old_batch, &mut input, &clock)
+            .is_ok());
+
+        fsm.apply(FsmEvent::PanicAbort, None).unwrap();
+        fsm.apply(
+            FsmEvent::ContainmentCompleted {
+                revert_to_idle: false,
+            },
+            None,
+        )
+        .unwrap();
+
+        let verifier3 = FakeTokenVerifier {
+            valid_token: "tok-3".to_string(),
+            claims: CapabilityTokenClaims {
+                session_id: "sess-a".to_string(),
+                issued_at_ms: 800,
+                expires_at_ms: 10_000,
+                hwnd_allowlist: vec![0x1111, 0x2222],
+                nonce: "nonce-3".to_string(),
+            },
+        };
+        fsm.apply(
+            FsmEvent::RequestAutoMode {
+                ui_toggle: true,
+                os_permission_ok: true,
+                raw_token: "tok-3".to_string(),
+                now_ms: 850,
+            },
+            Some(&verifier3),
+        )
+        .unwrap();
+
+        // Old batch must NOT resume even after a fresh token is activated.
+        let err = fsm
+            .dispatch_next_batch_chunk(&mut old_batch, &mut input, &clock)
+            .unwrap_err();
+        assert_eq!(err.abort_reason(), Some(AbortReason::InvalidToken));
+    }
+
+    #[test]
+    fn token_session_mismatch_rejected_before_recording_nonce() {
+        let verifier = FakeTokenVerifier {
+            valid_token: "tok-other-sess".to_string(),
+            claims: CapabilityTokenClaims {
+                session_id: "other-session".to_string(),
+                issued_at_ms: 100,
+                expires_at_ms: 10_000,
+                hwnd_allowlist: vec![0x1111],
+                nonce: "shared-nonce".to_string(),
+            },
+        };
+
+        let mut fsm = SessionFsm::new("sess-a");
+        fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
+            .unwrap();
+        fsm.apply(FsmEvent::TriggerCapture, None).unwrap();
+        fsm.apply(FsmEvent::CaptureCompleted, None).unwrap();
+        fsm.apply(
+            FsmEvent::InferenceCompleted {
+                suggestion: valid_manual_suggestion(),
+            },
+            None,
+        )
+        .unwrap();
+
+        let state = fsm
+            .apply(
+                FsmEvent::RequestAutoMode {
+                    ui_toggle: true,
+                    os_permission_ok: true,
+                    raw_token: "tok-other-sess".to_string(),
+                    now_ms: 500,
+                },
+                Some(&verifier),
+            )
+            .unwrap();
+        assert_eq!(
+            state,
+            FsmState::ContainmentAborting {
+                reason: AbortReason::InvalidToken
+            }
+        );
+
+        // Recover and verify that "shared-nonce" was NOT burned by the rejected session mismatch.
+        fsm.apply(
+            FsmEvent::ContainmentCompleted {
+                revert_to_idle: false,
+            },
+            None,
+        )
+        .unwrap();
+        let valid_verifier = FakeTokenVerifier {
+            valid_token: "tok-valid-sess".to_string(),
+            claims: CapabilityTokenClaims {
+                session_id: "sess-a".to_string(),
+                issued_at_ms: 100,
+                expires_at_ms: 10_000,
+                hwnd_allowlist: vec![0x1111],
+                nonce: "shared-nonce".to_string(),
+            },
+        };
+        let state2 = fsm
+            .apply(
+                FsmEvent::RequestAutoMode {
+                    ui_toggle: true,
+                    os_permission_ok: true,
+                    raw_token: "tok-valid-sess".to_string(),
+                    now_ms: 600,
+                },
+                Some(&valid_verifier),
+            )
+            .unwrap();
+        assert_eq!(state2, FsmState::Presenting(PresentingMode::Auto));
+    }
+
+    #[test]
+    fn batch_binds_to_first_target_hwnd_and_rejects_switch_within_allowlist() {
+        let verifier = FakeTokenVerifier {
+            valid_token: "tok-1".to_string(),
+            claims: CapabilityTokenClaims {
+                session_id: "sess-a".to_string(),
+                issued_at_ms: 100,
+                expires_at_ms: 10_000,
+                hwnd_allowlist: vec![0x1111, 0x2222],
+                nonce: "nonce-bind".to_string(),
+            },
+        };
+        let clock = FakeClock { now_ms: 500 };
+
+        let mut fsm = SessionFsm::new("sess-a");
+        fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
+            .unwrap();
+        fsm.apply(FsmEvent::TriggerCapture, None).unwrap();
+        fsm.apply(FsmEvent::CaptureCompleted, None).unwrap();
+        fsm.apply(
+            FsmEvent::InferenceCompleted {
+                suggestion: valid_manual_suggestion(),
+            },
+            None,
+        )
+        .unwrap();
+        fsm.apply(
+            FsmEvent::RequestAutoMode {
+                ui_toggle: true,
+                os_permission_ok: true,
+                raw_token: "tok-1".to_string(),
+                now_ms: 500,
+            },
+            Some(&verifier),
+        )
+        .unwrap();
+
+        let mut dispatcher = StatefulBatchDispatcher::new("abcdefghijklmnopqrstuvwxyz1234").unwrap();
+        let mut input = FakeInputPort {
+            foreground_sequence: vec![0x1111, 0x2222],
+            idx: 0,
+            sent_chunks: Vec::new(),
+            flushed: false,
+        };
+
+        assert!(fsm
+            .dispatch_next_batch_chunk(&mut dispatcher, &mut input, &clock)
+            .is_ok());
+        let err = fsm
+            .dispatch_next_batch_chunk(&mut dispatcher, &mut input, &clock)
+            .unwrap_err();
+        assert_eq!(err.abort_reason(), Some(AbortReason::HwndMismatch));
     }
 
     #[test]
@@ -423,5 +688,57 @@ mod target_a_auto_tests {
             StatefulBatchDispatcher::new("").unwrap_err(),
             DomainError::EmptyBatchPayload
         );
+    }
+
+    #[test]
+    fn adapter_failure_is_distinct_from_hwnd_mismatch() {
+        struct FailingInputPort;
+        impl InputPort for FailingInputPort {
+            fn foreground_hwnd(&self) -> Result<u64, DomainError> {
+                Err(DomainError::PortError("UIA bridge offline".to_string()))
+            }
+            fn preflight_hit_test(&self, _: &ProposedAction, _: &[u64]) -> Result<u64, DomainError> {
+                unreachable!()
+            }
+            fn send_text_chunk(&mut self, _: u64, _: &str) -> Result<(), DomainError> {
+                unreachable!()
+            }
+            fn send_click(&mut self, _: u64, _: NormalizedCoords) -> Result<(), DomainError> {
+                unreachable!()
+            }
+            fn abort_and_flush(&mut self) -> Result<(), DomainError> {
+                Err(DomainError::PortError("flush failed".to_string()))
+            }
+        }
+
+        let mut gate = ExecutionPolicyGate::new();
+        let verifier = FakeTokenVerifier {
+            valid_token: "tok-1".to_string(),
+            claims: CapabilityTokenClaims {
+                session_id: "sess-a".to_string(),
+                issued_at_ms: 100,
+                expires_at_ms: 10_000,
+                hwnd_allowlist: vec![0x1111],
+                nonce: "nonce-adapt".to_string(),
+            },
+        };
+        gate.validate_and_activate_token(&verifier, "tok-1", 500)
+            .unwrap();
+        let mut dispatcher = StatefulBatchDispatcher::new("hello world 12345").unwrap();
+        let mut input = FailingInputPort;
+        let clock = FakeClock { now_ms: 500 };
+
+        let err = dispatcher.dispatch_next(&mut gate, &mut input, &clock).unwrap_err();
+        assert!(matches!(
+            err,
+            BatchDispatchError::AdapterFailure {
+                operation: "foreground_hwnd",
+                flush_error: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(err.abort_reason(), None);
+        assert!(gate.active_claims().is_none());
+        assert_eq!(dispatcher.remaining_chunks(), 0);
     }
 }

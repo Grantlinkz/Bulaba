@@ -97,6 +97,9 @@ impl VideoRingBuffer {
     }
 }
 
+/// Maximum number of retained [`AudioGapMarker`] entries before coalescing.
+pub const MAX_PENDING_GAP_MARKERS: usize = 64;
+
 /// Emitted when the 10-second audio FIFO overflows so VAD resets cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioGapMarker {
@@ -176,7 +179,16 @@ impl AudioFifoBuffer {
                 timestamp_ms,
                 dropped_samples,
             };
-            self.gap_markers.push_back(marker);
+            if self.gap_markers.len() >= MAX_PENDING_GAP_MARKERS {
+                if let Some(last) = self.gap_markers.back_mut() {
+                    last.timestamp_ms = marker.timestamp_ms;
+                    last.dropped_samples = last
+                        .dropped_samples
+                        .saturating_add(marker.dropped_samples);
+                }
+            } else {
+                self.gap_markers.push_back(marker);
+            }
             Some(marker)
         } else {
             None

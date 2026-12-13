@@ -35,6 +35,7 @@ pub struct ExecutionPolicyGate {
     active_claims: Option<CapabilityTokenClaims>,
     used_nonces: HashSet<String>,
     panic_flagged: bool,
+    auth_generation: u64,
 }
 
 impl ExecutionPolicyGate {
@@ -44,12 +45,45 @@ impl ExecutionPolicyGate {
         Self::default()
     }
 
+    /// Returns the monotonic authorization generation for binding active batches.
+    #[must_use]
+    pub const fn auth_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
     /// Verifies a raw capability token via [`TokenVerifier`], enforces TTL, non-empty
     /// `hwnd_allowlist`, and single-session `nonce` anti-replay.
     pub fn validate_and_activate_token(
         &mut self,
         verifier: &dyn TokenVerifier,
         raw_token: &str,
+        now_ms: u64,
+    ) -> Result<&CapabilityTokenClaims, DomainError> {
+        self.validate_and_activate_token_internal(verifier, raw_token, None, now_ms)
+    }
+
+    /// Verifies a raw capability token and enforces an exact `expected_session_id` match
+    /// before recording the `nonce` or activating claims.
+    pub fn validate_and_activate_token_for_session(
+        &mut self,
+        verifier: &dyn TokenVerifier,
+        raw_token: &str,
+        expected_session_id: &str,
+        now_ms: u64,
+    ) -> Result<&CapabilityTokenClaims, DomainError> {
+        self.validate_and_activate_token_internal(
+            verifier,
+            raw_token,
+            Some(expected_session_id),
+            now_ms,
+        )
+    }
+
+    fn validate_and_activate_token_internal(
+        &mut self,
+        verifier: &dyn TokenVerifier,
+        raw_token: &str,
+        expected_session_id: Option<&str>,
         now_ms: u64,
     ) -> Result<&CapabilityTokenClaims, DomainError> {
         if raw_token.trim().is_empty() {
@@ -64,6 +98,14 @@ impl ExecutionPolicyGate {
             return Err(DomainError::TokenVerification(
                 "token session_id must not be empty".to_string(),
             ));
+        }
+        if let Some(expected_sid) = expected_session_id {
+            if claims.session_id != expected_sid {
+                return Err(DomainError::TokenVerification(format!(
+                    "token session_id '{}' does not match active session '{}'",
+                    claims.session_id, expected_sid
+                )));
+            }
         }
         if claims.nonce.trim().is_empty() {
             return Err(DomainError::TokenVerification(
@@ -92,6 +134,7 @@ impl ExecutionPolicyGate {
         }
 
         self.panic_flagged = false;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
         self.active_claims = Some(claims);
         tracing::info!(
             session_id = %self.active_claims.as_ref().map_or("", |c| c.session_id.as_str()),
@@ -125,21 +168,27 @@ impl ExecutionPolicyGate {
         Ok(())
     }
 
-    /// Marks the gate as panic-aborted and revokes active claims immediately.
+    /// Marks the gate as panic-aborted, revokes active claims, and invalidates the
+    /// current authorization generation immediately.
     pub fn trigger_panic(&mut self) {
         self.panic_flagged = true;
         self.active_claims = None;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
     }
 
-    /// Revokes the active capability token without flagging panic (e.g., on `HwndMismatch` or `Idle`).
+    /// Revokes the active capability token and invalidates the current authorization
+    /// generation without flagging panic (e.g., on `HwndMismatch` or `Idle`).
     pub fn revoke_active_token(&mut self) {
         self.active_claims = None;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
     }
 
-    /// Clears panic flag and active claims when returning to a clean manual/idle state.
+    /// Clears panic flag and active claims when returning to a clean manual/idle state,
+    /// advancing the authorization generation so prior batches cannot resume.
     pub fn reset_containment(&mut self) {
         self.panic_flagged = false;
         self.active_claims = None;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
     }
 
     /// Returns the currently active claims, if any.
@@ -194,13 +243,79 @@ pub enum BatchStepOutcome {
     Completed,
 }
 
+/// Error returned by [`StatefulBatchDispatcher::dispatch_next`], preserving the original
+/// abort reason or adapter failure alongside any `abort_and_flush()` cleanup error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BatchDispatchError {
+    #[error("batch containment abort ({reason:?})")]
+    ContainmentAbort {
+        reason: AbortReason,
+        flush_error: Option<String>,
+    },
+    #[error("input adapter failure during {operation}: {message}")]
+    AdapterFailure {
+        operation: &'static str,
+        message: String,
+        flush_error: Option<String>,
+    },
+}
+
+impl BatchDispatchError {
+    /// Returns the containment [`AbortReason`] if this error was a policy/containment abort.
+    #[must_use]
+    pub const fn abort_reason(&self) -> Option<AbortReason> {
+        match self {
+            Self::ContainmentAbort { reason, .. } => Some(*reason),
+            Self::AdapterFailure { .. } => None,
+        }
+    }
+
+    /// Returns any `abort_and_flush()` cleanup error observed during fail-closed abort.
+    #[must_use]
+    pub fn flush_error(&self) -> Option<&str> {
+        match self {
+            Self::ContainmentAbort { flush_error, .. }
+            | Self::AdapterFailure { flush_error, .. } => flush_error.as_deref(),
+        }
+    }
+}
+
+impl From<BatchDispatchError> for DomainError {
+    fn from(err: BatchDispatchError) -> Self {
+        match err {
+            BatchDispatchError::ContainmentAbort {
+                reason,
+                flush_error: None,
+            } => Self::ContainmentAbort(reason),
+            BatchDispatchError::ContainmentAbort {
+                reason,
+                flush_error: Some(flush_err),
+            } => Self::ContainmentAbortWithFlushError {
+                reason,
+                flush_error: flush_err,
+            },
+            BatchDispatchError::AdapterFailure {
+                operation,
+                message,
+                flush_error,
+            } => Self::BatchAdapterFailure {
+                operation: operation.to_string(),
+                message,
+                flush_error,
+            },
+        }
+    }
+}
+
 /// Stateful `15–25` char batch dispatcher that re-verifies foreground `HWND`, token TTL,
-/// and panic state before every chunk.
+/// authorization generation, and panic state before every chunk.
 #[derive(Debug, Clone)]
 pub struct StatefulBatchDispatcher {
     pending_chunks: VecDeque<String>,
-    dispatched_chunks: usize,
     dispatched_chars: usize,
+    target_hwnd: Option<u64>,
+    bound_generation: Option<u64>,
+    terminal_abort: Option<BatchDispatchError>,
 }
 
 impl StatefulBatchDispatcher {
@@ -209,9 +324,18 @@ impl StatefulBatchDispatcher {
         let chunks = chunk_text_utf8(text, CHUNK_MIN_CHARS, CHUNK_MAX_CHARS)?;
         Ok(Self {
             pending_chunks: VecDeque::from(chunks),
-            dispatched_chunks: 0,
             dispatched_chars: 0,
+            target_hwnd: None,
+            bound_generation: None,
+            terminal_abort: None,
         })
+    }
+
+    /// Creates a new dispatcher bound to the gate's current authorization generation.
+    pub fn new_for_gate(text: &str, gate: &ExecutionPolicyGate) -> Result<Self, DomainError> {
+        let mut dispatcher = Self::new(text)?;
+        dispatcher.bound_generation = Some(gate.auth_generation());
+        Ok(dispatcher)
     }
 
     /// Returns the number of remaining chunks in the queue.
@@ -231,40 +355,110 @@ impl StatefulBatchDispatcher {
         self.pending_chunks.clear();
     }
 
-    /// Dispatches the next chunk only after re-verifying `HWND`, token TTL, and panic state.
-    /// On any failure, flushes the queue and calls `input.abort_and_flush()` with zero chars leaked.
+    #[cfg(feature = "profile-a-auto-capable")]
+    fn abort_with_reason(
+        &mut self,
+        gate: &mut ExecutionPolicyGate,
+        input: &mut dyn InputPort,
+        reason: AbortReason,
+    ) -> BatchDispatchError {
+        self.flush();
+        gate.revoke_active_token();
+        let flush_error = input.abort_and_flush().err().map(|e| e.to_string());
+        let err = BatchDispatchError::ContainmentAbort {
+            reason,
+            flush_error,
+        };
+        self.terminal_abort = Some(err.clone());
+        err
+    }
+
+    #[cfg(feature = "profile-a-auto-capable")]
+    fn abort_with_adapter_error(
+        &mut self,
+        gate: &mut ExecutionPolicyGate,
+        input: &mut dyn InputPort,
+        operation: &'static str,
+        message: String,
+    ) -> BatchDispatchError {
+        self.flush();
+        gate.revoke_active_token();
+        let flush_error = input.abort_and_flush().err().map(|e| e.to_string());
+        let err = BatchDispatchError::AdapterFailure {
+            operation,
+            message,
+            flush_error,
+        };
+        self.terminal_abort = Some(err.clone());
+        err
+    }
+
+    /// Dispatches the next chunk only after re-verifying `HWND` (bound to the batch's verified
+    /// target window), token TTL, authorization generation, and panic state.
+    /// On any failure, flushes the queue, revokes the active token, and calls
+    /// `input.abort_and_flush()` with zero chars leaked.
     #[cfg(feature = "profile-a-auto-capable")]
     pub fn dispatch_next(
         &mut self,
         gate: &mut ExecutionPolicyGate,
         input: &mut dyn InputPort,
         clock: &dyn MonotonicClock,
-    ) -> Result<BatchStepOutcome, AbortReason> {
+    ) -> Result<BatchStepOutcome, BatchDispatchError> {
+        if let Some(abort) = &self.terminal_abort {
+            return Err(abort.clone());
+        }
         if self.pending_chunks.is_empty() {
             return Ok(BatchStepOutcome::Completed);
         }
 
-        let now_ms = clock.now_ms();
+        let current_gen = gate.auth_generation();
+        if let Some(bound_gen) = self.bound_generation {
+            if bound_gen != current_gen {
+                return Err(self.abort_with_reason(gate, input, AbortReason::InvalidToken));
+            }
+        } else {
+            self.bound_generation = Some(current_gen);
+        }
+
         let hwnd = match input.foreground_hwnd() {
             Ok(h) => h,
-            Err(_) => {
-                self.flush();
-                gate.revoke_active_token();
-                let _ = input.abort_and_flush();
-                return Err(AbortReason::HwndMismatch);
+            Err(err @ DomainError::HwndMismatch { .. }) => {
+                tracing::warn!(error = %err, "foreground_hwnd reported HWND mismatch");
+                return Err(self.abort_with_reason(gate, input, AbortReason::HwndMismatch));
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "foreground_hwnd adapter error");
+                return Err(self.abort_with_adapter_error(
+                    gate,
+                    input,
+                    "foreground_hwnd",
+                    err.to_string(),
+                ));
             }
         };
 
+        let now_ms = clock.now_ms();
+
         if let Err(reason) = gate.check_chunk_preconditions(hwnd, now_ms) {
-            self.flush();
-            gate.revoke_active_token();
-            let _ = input.abort_and_flush();
             tracing::warn!(
                 reason = reason.as_str(),
                 hwnd = hwnd,
                 "mid-batch containment abort triggered before chunk dispatch"
             );
-            return Err(reason);
+            return Err(self.abort_with_reason(gate, input, reason));
+        }
+
+        if let Some(expected_hwnd) = self.target_hwnd {
+            if hwnd != expected_hwnd {
+                tracing::warn!(
+                    expected_hwnd = expected_hwnd,
+                    actual_hwnd = hwnd,
+                    "mid-batch target HWND changed"
+                );
+                return Err(self.abort_with_reason(gate, input, AbortReason::HwndMismatch));
+            }
+        } else {
+            self.target_hwnd = Some(hwnd);
         }
 
         let chunk = self
@@ -273,14 +467,20 @@ impl StatefulBatchDispatcher {
             .expect("front chunk verified present");
         let chunk_chars = chunk.chars().count();
 
-        if input.send_text_chunk(hwnd, &chunk).is_err() {
-            self.flush();
-            gate.revoke_active_token();
-            let _ = input.abort_and_flush();
-            return Err(AbortReason::HwndMismatch);
+        if let Err(err) = input.send_text_chunk(hwnd, &chunk) {
+            return match err {
+                DomainError::HwndMismatch { .. } => {
+                    Err(self.abort_with_reason(gate, input, AbortReason::HwndMismatch))
+                }
+                other => Err(self.abort_with_adapter_error(
+                    gate,
+                    input,
+                    "send_text_chunk",
+                    other.to_string(),
+                )),
+            };
         }
 
-        self.dispatched_chunks += 1;
         self.dispatched_chars += chunk_chars;
 
         if self.pending_chunks.is_empty() {

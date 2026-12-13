@@ -204,7 +204,12 @@ impl SessionFsm {
                     return Err(DomainError::ConsentRequired);
                 }
                 match self.state {
-                    FsmState::Idle | FsmState::Presenting(_) => {
+                    FsmState::Idle | FsmState::Presenting(PresentingMode::Manual) => {
+                        self.state = FsmState::Capturing;
+                        Ok(self.state)
+                    }
+                    FsmState::Presenting(PresentingMode::Auto) => {
+                        self.policy_gate.revoke_active_token();
                         self.state = FsmState::Capturing;
                         Ok(self.state)
                     }
@@ -378,7 +383,12 @@ impl SessionFsm {
 
         match self
             .policy_gate
-            .validate_and_activate_token(token_verifier, raw_token, now_ms)
+            .validate_and_activate_token_for_session(
+                token_verifier,
+                raw_token,
+                &self.session_id,
+                now_ms,
+            )
         {
             Ok(_) => {
                 self.state = FsmState::Presenting(PresentingMode::Auto);
@@ -392,6 +402,42 @@ impl SessionFsm {
             Err(_) => {
                 self.enter_containment(AbortReason::InvalidToken);
                 Ok(self.state)
+            }
+        }
+    }
+
+    /// Single entry point for dispatching the next batch chunk within this session.
+    ///
+    /// Owns both [`crate::policy::StatefulBatchDispatcher::dispatch_next`] and the
+    /// corresponding fail-closed FSM transition (`FsmEvent::HwndMismatch`,
+    /// `FsmEvent::InvalidToken`, or `FsmEvent::PanicAbort`) whenever an abort occurs.
+    #[cfg(feature = "profile-a-auto-capable")]
+    pub fn dispatch_next_batch_chunk(
+        &mut self,
+        dispatcher: &mut crate::policy::StatefulBatchDispatcher,
+        input: &mut dyn crate::ports::InputPort,
+        clock: &dyn crate::clock::MonotonicClock,
+    ) -> Result<crate::policy::BatchStepOutcome, crate::policy::BatchDispatchError> {
+        match dispatcher.dispatch_next(&mut self.policy_gate, input, clock) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                match err.abort_reason() {
+                    Some(AbortReason::HwndMismatch) => {
+                        let _ = self.apply(FsmEvent::HwndMismatch, None);
+                    }
+                    Some(AbortReason::InvalidToken) => {
+                        let _ = self.apply(FsmEvent::InvalidToken, None);
+                    }
+                    Some(AbortReason::PanicHotkey) => {
+                        let _ = self.apply(FsmEvent::PanicAbort, None);
+                    }
+                    Some(AbortReason::SchemaFail) | None => {
+                        if matches!(self.state, FsmState::Presenting(PresentingMode::Auto)) {
+                            let _ = self.apply(FsmEvent::InvalidToken, None);
+                        }
+                    }
+                }
+                Err(err)
             }
         }
     }

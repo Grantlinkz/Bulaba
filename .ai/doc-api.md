@@ -70,7 +70,7 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 
 ### Core Domain Abort & Error Taxonomy (`crates/core-domain/src/lib.rs`)
 - `AbortReason`: `PanicHotkey` (`"panic_hotkey"`), `HwndMismatch` (`"hwnd_mismatch"`), `InvalidToken` (`"invalid_token"`), `SchemaFail` (`"schema_fail"`).
-- `DomainError`: `ConsentRequired`, `CloudConsentRequired`, `InvalidTransition { from, event }`, `SchemaValidation(String)`, `TokenVerification(String)`, `HwndMismatch { actual }`, `EmptyBatchPayload`, `AutoCapabilityDisabled`, `PortError(String)`, `ContainmentAbort(AbortReason)`.
+- `DomainError`: `ConsentRequired`, `CloudConsentRequired`, `InvalidTransition { from, event }`, `SchemaValidation(String)`, `TokenVerification(String)`, `HwndMismatch { actual }`, `EmptyBatchPayload`, `AutoCapabilityDisabled`, `PortError(String)`, `BatchAdapterFailure { operation, message, flush_error }`, `ContainmentAbort(AbortReason)`, `ContainmentAbortWithFlushError { reason, flush_error }`.
 
 ---
 
