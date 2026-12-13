@@ -1,0 +1,358 @@
+openapi: 3.1.0
+info:
+  title: Bulaba AI Router & Diagnostic API
+  version: 0.1.0
+  description: >
+    Authoritative OpenAPI 3.1 contract for the Bulaba (`profile-gated-assistant`)
+    local AI Router HTTP endpoints and fail-closed shared domain schemas.
+    All responses enforce strict schema validation (`additionalProperties: false`)
+    and revert fail-closed to `Presenting.Manual` on any violation.
+servers:
+  - url: http://127.0.0.1:11435
+    description: Localhost-bound AI Router (default Local Mode / diagnostic interface)
+
+paths:
+  /healthz:
+    get:
+      operationId: getHealthz
+      summary: Liveness check for local AI Router or mock server
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthzResponse"
+
+  /ready:
+    get:
+      operationId: getReady
+      summary: Readiness check verifying active Local/Cloud provider reachability and OS Keychain credential status
+      responses:
+        "200":
+          description: Service is ready to handle inference requests
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+        "503":
+          description: Active provider unreachable or required credentials missing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/chat/completions:
+    post:
+      operationId: createChatCompletion
+      summary: OpenAI-compatible multimodal inference endpoint with fail-closed JSON schema output
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+        - $ref: "#/components/parameters/RequestIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+      responses:
+        "200":
+          description: Inference completed with validated AssistantSuggestion payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletionResponse"
+        "400":
+          description: Malformed request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Fail-closed schema validation failure on model output
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Upstream Local or Cloud inference provider unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/audio/transcriptions:
+    post:
+      operationId: createAudioTranscription
+      summary: OpenAI-compatible STT transcription endpoint for 16 kHz PCM audio segments
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+        - $ref: "#/components/parameters/RequestIdHeader"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/AudioTranscriptionRequest"
+      responses:
+        "200":
+          description: Audio segment transcribed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AudioTranscriptionResponse"
+        "400":
+          description: Invalid audio format or parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Upstream Local or Cloud STT provider unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  parameters:
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Client-generated idempotency key for safe retries and failover correlation.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    RequestIdHeader:
+      name: X-Request-Id
+      in: header
+      required: false
+      description: Correlated trace/request identifier propagated into structured JSON logs.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+
+  schemas:
+    AiMode:
+      type: string
+      enum: ["local", "cloud"]
+
+    AbortReason:
+      type: string
+      enum: ["panic_hotkey", "hwnd_mismatch", "invalid_token", "schema_fail"]
+
+    HealthzResponse:
+      type: object
+      additionalProperties: false
+      required: ["status", "mode", "version"]
+      properties:
+        status:
+          type: string
+          enum: ["ok"]
+        mode:
+          $ref: "#/components/schemas/AiMode"
+        version:
+          type: string
+
+    ReadyResponse:
+      type: object
+      additionalProperties: false
+      required: ["ready", "active_provider", "mode", "keychain_configured"]
+      properties:
+        ready:
+          type: boolean
+        active_provider:
+          type: string
+        mode:
+          $ref: "#/components/schemas/AiMode"
+        keychain_configured:
+          type: boolean
+
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: ["code", "message", "trace_id"]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        trace_id:
+          type: string
+        abort_reason:
+          oneOf:
+            - $ref: "#/components/schemas/AbortReason"
+            - type: "null"
+
+    NormalizedCoords:
+      type: object
+      additionalProperties: false
+      required: ["x", "y"]
+      properties:
+        x:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+        y:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+
+    ProposedAction:
+      type: object
+      additionalProperties: false
+      required: ["action_type", "target_hint"]
+      properties:
+        action_type:
+          type: string
+          enum: ["click", "type_text"]
+        target_hint:
+          type: string
+          minLength: 1
+        normalized_coords:
+          oneOf:
+            - $ref: "#/components/schemas/NormalizedCoords"
+            - type: "null"
+        text_payload:
+          type: ["string", "null"]
+
+    AssistantSuggestion:
+      type: object
+      additionalProperties: false
+      required:
+        - "suggestion_id"
+        - "mode"
+        - "talking_points"
+        - "confidence"
+        - "trace_id"
+      properties:
+        suggestion_id:
+          type: string
+          minLength: 1
+        mode:
+          type: string
+          enum: ["manual_card", "auto_action"]
+        talking_points:
+          type: array
+          items:
+            type: string
+        proposed_action:
+          oneOf:
+            - $ref: "#/components/schemas/ProposedAction"
+            - type: "null"
+        confidence:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+        trace_id:
+          type: string
+          minLength: 1
+
+    ChatMessage:
+      type: object
+      additionalProperties: false
+      required: ["role", "content"]
+      properties:
+        role:
+          type: string
+          enum: ["system", "user", "assistant"]
+        content:
+          type: string
+
+    ResponseFormat:
+      type: object
+      additionalProperties: false
+      required: ["type"]
+      properties:
+        type:
+          type: string
+          enum: ["json_object", "json_schema"]
+
+    ChatCompletionRequest:
+      type: object
+      additionalProperties: false
+      required: ["model", "messages"]
+      properties:
+        model:
+          type: string
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        temperature:
+          type: number
+          minimum: 0.0
+          maximum: 2.0
+        max_tokens:
+          type: integer
+          minimum: 1
+        stream:
+          type: boolean
+        response_format:
+          $ref: "#/components/schemas/ResponseFormat"
+
+    ChatCompletionChoice:
+      type: object
+      additionalProperties: false
+      required: ["index", "suggestion", "finish_reason"]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        suggestion:
+          $ref: "#/components/schemas/AssistantSuggestion"
+        finish_reason:
+          type: string
+
+    ChatCompletionResponse:
+      type: object
+      additionalProperties: false
+      required: ["id", "model", "choices", "trace_id"]
+      properties:
+        id:
+          type: string
+        model:
+          type: string
+        choices:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ChatCompletionChoice"
+        trace_id:
+          type: string
+
+    AudioTranscriptionRequest:
+      type: object
+      additionalProperties: false
+      required: ["file", "model"]
+      properties:
+        file:
+          type: string
+          format: binary
+          description: 16 kHz mono PCM audio segment
+        model:
+          type: string
+        language:
+          type: string
+        response_format:
+          type: string
+          enum: ["json", "verbose_json"]
+
+    AudioTranscriptionResponse:
+      type: object
+      additionalProperties: false
+      required: ["text", "duration_ms", "trace_id"]
+      properties:
+        text:
+          type: string
+        language:
+          type: ["string", "null"]
+        duration_ms:
+          type: integer
+          minimum: 0
+        trace_id:
+          type: string

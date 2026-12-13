@@ -215,7 +215,10 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path "Cargo.toml") {
-            cargo test --workspace --exclude build-target-a --exclude build-target-b
+            $excludeArgs = @()
+            if (Test-Path "crates/build-target-a") { $excludeArgs += @("--exclude", "build-target-a") }
+            if (Test-Path "crates/build-target-b") { $excludeArgs += @("--exclude", "build-target-b") }
+            cargo test --workspace @excludeArgs
           } else {
             Write-Host "Phase 0: Cargo.toml not yet created; skipping Rust unit/property tests."
           }
