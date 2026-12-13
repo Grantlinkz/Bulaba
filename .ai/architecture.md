@@ -13,7 +13,7 @@ Bulaba is structured as a **Rust Modular Monolith using Hexagonal Architecture (
    - **4-Frame Drop-Oldest Video Ring**: Non-blocking ring buffer that drops the oldest frame under backpressure.
    - **10-Second 16 kHz Audio FIFO + `AudioGapMarker`**: Emits an explicit `AudioGapMarker` on overflow to cleanly reset VAD without corrupting transcript alignment.
 3. **Layer 3 — Concurrency, Monotonic Clocks & Domain Governance (`core-domain/src/{fsm,clock,policy,router}`)**:
-   - **Deterministic FSM**: `Idle -> Capturing -> Inferring -> [Presenting.Manual | Presenting.Auto] -> [Containment.Aborting] -> Idle`.
+   - **Deterministic FSM**: `Idle -> Capturing -> Inferring -> [Presenting.Manual | Presenting.Auto] -> [Containment.Aborting -> Presenting.Manual | Idle]` (`Containment.Aborting` reverts to `Presenting.Manual` on Auto containment abort to preserve manual cards, or `Idle` on session dismiss/fatal reset).
    - **Monotonic A/V Aligner**: Per-process monotonic clock trait keeping audio-to-video alignment within `±250 ms`.
    - **Execution Policy Gate**: Enforces non-destructive target allowlists, 15–25 character batch chunking, capability-token verification, and `< 50 ms` panic abort (`Containment.Aborting -> Presenting.Manual`).
    - **Singleton Lifecycle**: Coordinated single-instance lifecycle for the structured logger, monotonic clock, and HTTP connection pool.
@@ -35,7 +35,8 @@ profile-gated-assistant/
 ├── Cargo.toml                      # Workspace manifest & compile-time feature profiles
 ├── api/
 │   └── openapi/
-│       └── openapi.yaml            # OpenAPI 3.1 contract for AI Router & local diagnostics
+│       └── openapi.yaml            # OpenAPI 3.1 contract for AI Router HTTP endpoints & shared JSON schemas
+├── prompt/                         # Phase/feature implementation plans written before substantial code changes
 ├── docs/
 │   ├── requirements.md             # One-page scope, consent boundaries, EDID splitter spec & v1 cuts
 │   ├── architecture-blueprint.md   # Hexagonal 4-layer diagrams + macOS v2 extension spec

@@ -15,7 +15,7 @@ Before planning, editing, or reviewing any code in this repository, you MUST rea
 
 ## Mandatory Engineering Invariants
 
-1. **Continuous Doc API & OpenAPI 3.1 Sync**: Always update [`.ai/doc-api.md`](.ai/doc-api.md) and `api/openapi/openapi.yaml` on **every code change or addition**, no matter how small the modification is, whenever any endpoint, AI Router schema, Tauri IPC command/event, core-domain port, or metric is created or modified.
+1. **Continuous Doc API & OpenAPI 3.1 Sync**: Always update [`.ai/doc-api.md`](.ai/doc-api.md) on **every code change or addition**, no matter how small the modification is, whenever any HTTP endpoint, AI Router schema, Tauri IPC command/event, `core-domain` port, or metric is created or modified; keep `api/openapi/openapi.yaml` in sync whenever any HTTP endpoint or shared JSON schema changes.
 2. **Secured Logging**: All logs must be structured JSON (`tracing` JSON formatter). Strictly redact `Authorization` headers, API keys, signed capability tokens, OS Keychain secrets, and raw user/transcript PII/PHI before emission. Never use `println!`, `eprintln!`, `dbg!`, or `console.log` in production code.
 3. **Compile-Time Isolation & Core Domain Purity**: Keep `crates/core-domain` 100% OS- and hardware-agnostic. Never link `adapters-windows` or `InputPort` into `build-target-b`.
 4. **Fail-Closed Containment**: Default to `Presenting.Manual`; revert in `< 50 ms` on `Ctrl+Shift+Escape`, foreground `HWND` mismatch, invalid capability token, or malformed AI JSON.

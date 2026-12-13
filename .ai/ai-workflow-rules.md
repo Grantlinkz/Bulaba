@@ -20,7 +20,7 @@ Build Bulaba (`profile-gated-assistant`) incrementally following a spec-driven w
 
 ## Non-Negotiable Invariants
 
-1. **Continuous Doc API & OpenAPI Maintenance**: [`.ai/doc-api.md`](doc-api.md) and `api/openapi/openapi.yaml` (OpenAPI 3.1) MUST be updated on **every code change or addition**, regardless of how small the modification is, whenever any endpoint, AI Router schema, Tauri IPC command/event, port trait, or metric changes.
+1. **Continuous Doc API & OpenAPI Maintenance**: [`.ai/doc-api.md`](doc-api.md) MUST be updated on **every code change or addition**, regardless of how small the modification is, whenever any HTTP endpoint, AI Router schema, Tauri IPC command/event, `core-domain` port trait, or metric changes; `api/openapi/openapi.yaml` (OpenAPI 3.1) MUST be kept in sync whenever any HTTP endpoint or shared JSON schema changes.
 2. **Secured Logging**: All logs must be structured JSON. Strictly redact `Authorization` headers, API keys, capability tokens, OS Keychain secrets, and raw user/transcript PII/PHI before emission. Never use `println!`, `eprintln!`, `dbg!`, or `console.log`.
 3. **Compile-Time Isolation**: Never link `adapters-windows` or enable `profile-a-auto-capable` in `build-target-b`.
 4. **Core Domain Purity**: Keep `crates/core-domain` 100% OS- and hardware-agnostic.

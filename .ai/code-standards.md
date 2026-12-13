@@ -37,6 +37,8 @@
 - **AI Router (`crates/ai-router`)**:
   - Use `#[serde(deny_unknown_fields)]` on all response models; fail closed to `Presenting.Manual` on any schema violation.
   - Wrap untrusted OCR/audio text in strict prompt-injection delimiters before LLM submission.
+- **Hardware & OS Test Isolation**:
+  - Default `cargo test --workspace` runs in CI without physical capture cards or multi-DPI monitors. Unit/contract tests in `adapters-windows` and `adapters-hardware-tap` MUST use mocks/fakes, while physical-hardware or live-monitor tests MUST be gated with `#[ignore]`.
 
 ---
 

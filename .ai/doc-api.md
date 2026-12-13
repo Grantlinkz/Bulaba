@@ -3,7 +3,7 @@
 This document is the authoritative specification for all OpenAPI 3.1 AI Router / diagnostic HTTP contracts, fail-closed JSON schemas, `core-domain` port traits, and Tauri v2 IPC commands/events.
 
 > [!IMPORTANT]
-> **Continuous Doc API & OpenAPI 3.1 Updates**: This file and `api/openapi/openapi.yaml` MUST be updated on **every code change or addition**, regardless of how small the modification is, whenever any endpoint, AI Router schema, Tauri IPC command/event, port contract, or metric changes.
+> **Continuous Doc API & OpenAPI 3.1 Updates**: [`.ai/doc-api.md`](doc-api.md) MUST be updated on **every code change or addition**, regardless of how small the modification is, whenever any HTTP endpoint, AI Router schema, Tauri IPC command/event, `core-domain` port trait, or metric changes. `api/openapi/openapi.yaml` (OpenAPI 3.1) MUST be kept in sync whenever any HTTP endpoint or shared JSON schema changes.
 
 ---
 
@@ -26,11 +26,13 @@ The `ai-router` crate wraps localhost-bound offline models (`127.0.0.1` Ollama /
 
 All AI responses parsed by `ai-router/src/contract/` use strict schema validation (`deny_unknown_fields` in Serde / `additionalProperties: false` in OpenAPI 3.1). Any malformed JSON, unknown field, or out-of-bounds coordinate triggers **fail-closed reversion to `Presenting.Manual`**.
 
+`AssistantSuggestion` and `ProposedAction` are owned by `crates/core-domain` (pure Rust + `serde` with `#[serde(deny_unknown_fields)]`) so `InferencePort` operates on domain types without OS/network dependencies.
+
 ### `AssistantSuggestion` (Strict JSON Output from `ai-router`)
 - `suggestion_id` (`string`, UUID/ULID): Unique suggestion identifier for idempotency and audit correlation.
 - `mode` (`"manual_card" | "auto_action"`): Requested presentation mode (Target B rejects or ignores `"auto_action"` at compile time; Target A requires `Presenting.Auto` + capability token).
 - `talking_points` (`array<string>`): Concise spoken/visual bullet points for the operator.
-- `proposed_action` (`ProposedAction | null`): Optional automated action (e.g., `RequestClick` or `RequestType`), strictly validated by `ExecutionPolicyGate`.
+- `proposed_action` (`ProposedAction | null`): Optional automated action (`RequestClick` / `RequestType`), strictly validated by `ExecutionPolicyGate`.
 - `confidence` (`number`, `0.0..=1.0`): Model confidence score.
 - `trace_id` (`string`): Correlated trace identifier.
 
@@ -40,9 +42,18 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 - `normalized_coords` (`{ x: number, y: number } | null`): Normalized `[0.0, 1.0]` coordinates mapped by `adapters-windows` (`GetDpiForMonitor` + UIA + preflight `HWND` hit-test).
 - `text_payload` (`string | null`): Text to inject in `15–25` character batches after per-chunk foreground `HWND` verification.
 
+### `CapabilityTokenClaims` (`Target A Only`, signed HMAC-SHA256 / Ed25519)
+- `session_id` (`string`, UUID/ULID): Current session identifier.
+- `issued_at_ms` (`u64`): Monotonic/epoch issuance timestamp.
+- `expires_at_ms` (`u64`): Short-lived expiration timestamp (time-bounded).
+- `hwnd_allowlist` (`array<u64>`): Authorized target `HWND` handles for `Presenting.Auto`.
+- `nonce` (`string`): Single-session anti-replay nonce.
+
 ---
 
 ## 3. Core Domain Port Traits (`crates/core-domain/src/ports/`)
+
+`core-domain` port traits are pure Rust (no `tokio::net`, `reqwest`, or OS handles); adapters bridge async I/O and hardware/OS APIs.
 
 | Port Trait | Availability | Responsibility |
 | :--- | :--- | :--- |
@@ -57,11 +68,13 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 
 ### Target A (`build-target-a`) & Shared Commands
 - `get_session_state` $\rightarrow$ Returns current FSM state (`Idle`, `Capturing`, `Inferring`, `Presenting.Manual`, `Presenting.Auto`, `Containment.Aborting`), active AI mode (`Local` | `Cloud`), and consent status.
+- `grant_capture_consent(accepted)` $\rightarrow$ Records explicit first-run operator consent for audio/screen capture (required for all-party recording compliance before leaving `Idle`).
 - `set_ai_mode(mode, consent_confirmed)` $\rightarrow$ Switches between `Local` (default) and `Cloud` (requires explicit opt-in + OS Keychain credential).
 - `trigger_capture()` $\rightarrow$ Hotkey-triggered capture-to-inference flow.
 - `panic_abort()` $\rightarrow$ Immediately flushes batch queue and reverts FSM to `Presenting.Manual` (`< 50 ms`).
 
 ### Target A Exclusive Commands (`profile-a-auto-capable`)
+- `issue_capability_token(target_hwnd_allowlist)` $\rightarrow$ Verifies Windows accessibility/input permissions and mints a short-lived, session-scoped signed `CapabilityToken` (signing key stays in OS Keychain / backend memory).
 - `enable_auto_mode(capability_token, target_hwnd_allowlist)` $\rightarrow$ Transitions to `Presenting.Auto` only if UI toggle + OS accessibility/input permission + valid signed capability token all pass.
 
 ### Tauri Events (Backend $\rightarrow$ UI)
@@ -75,7 +88,7 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 
 *(All logs are structured JSON; secrets, capability tokens, API keys, and raw transcript PII are strictly redacted.)*
 
-- `bulaba_capture_to_present_ms` (Histogram: `mode="local|cloud"`, `trigger="hotkey|vad"`) — Target `p95 < 1200 ms` (Cloud), `< 2500 ms` (Local), `< 1800 ms` (VAD).
+- `bulaba_capture_to_present_ms` (Histogram: `mode="local|cloud"`, `trigger="hotkey|vad"`) — Target `p95 < 1200 ms` (Cloud), `< 2500 ms` (Local), `< 1800 ms` (VAD pre-buffered streaming Cloud/audio fast path).
 - `bulaba_panic_abort_latency_ms` (Histogram) — Target `< 50 ms`.
 - `bulaba_dpi_targeting_error_px` (Histogram) — Target `< 3 px`.
 - `bulaba_av_sync_drift_ms` (Gauge) — Target `[-250, +250] ms`.

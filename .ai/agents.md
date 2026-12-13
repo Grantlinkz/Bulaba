@@ -9,7 +9,7 @@ Your job is to understand incoming tasks, follow the architectural blueprints in
 ## 1. System Role & Architecture Context
 
 1. **Pure Core Domain (`crates/core-domain`)**:
-   - Owns the deterministic FSM (`Idle -> Capturing -> Inferring -> [Presenting.Manual | Presenting.Auto] -> [Containment.Aborting] -> Idle`), 4-frame drop-oldest video ring, 10s 16 kHz audio FIFO with `AudioGapMarker`, `±250 ms` monotonic A/V aligner, modality-aware prompt router, and `ExecutionPolicyGate`.
+   - Owns the deterministic FSM (`Idle -> Capturing -> Inferring -> [Presenting.Manual | Presenting.Auto] -> [Containment.Aborting -> Presenting.Manual | Idle]`), 4-frame drop-oldest video ring, 10s 16 kHz audio FIFO with `AudioGapMarker`, `±250 ms` monotonic A/V aligner, modality-aware prompt router, and `ExecutionPolicyGate`.
    - Zero OS or hardware dependencies; communicates solely via `ScreenPort`, `AudioPort`, `InferencePort`, and feature-gated `InputPort`.
 2. **Unified AI Router (`crates/ai-router`)**:
    - OpenAI-compatible router supporting localhost-bound Ollama/LM Studio + local STT (Local Mode, default) and explicit-consent streaming Cloud STT + multimodal LLMs (Cloud Mode).
@@ -25,7 +25,7 @@ Your job is to understand incoming tasks, follow the architectural blueprints in
 
 ## 2. Core Operational Invariants
 
-1. **Continuous Doc API & OpenAPI Maintenance**: [`.ai/doc-api.md`](doc-api.md) and `api/openapi/openapi.yaml` (OpenAPI 3.1) MUST be updated on **every code change or addition**, regardless of how small the modification is, whenever any endpoint, schema, Tauri IPC command/event, port trait, or metric is affected.
+1. **Continuous Doc API & OpenAPI Maintenance**: [`.ai/doc-api.md`](doc-api.md) MUST be updated on **every code change or addition**, regardless of how small the modification is, whenever any HTTP endpoint, schema, Tauri IPC command/event, port trait, or metric is affected; `api/openapi/openapi.yaml` (OpenAPI 3.1) MUST be updated whenever any HTTP endpoint or shared JSON schema changes.
 2. **Secured Logging**: All logs must be structured JSON (`tracing` JSON subscriber). Strictly redact `Authorization` headers, API keys, capability tokens, OS Keychain secrets, and raw user/transcript PII/PHI. Never use `println!`, `eprintln!`, `dbg!`, or `console.log`.
 3. **Compile-Time Isolation**: Never introduce runtime profile toggles that leave `InputPort` linked into `build-target-b`.
 4. **Fail-Closed Containment**: Any `HWND` mismatch, invalid capability token, malformed AI JSON, or panic hotkey must immediately flush the batch queue and revert to `Presenting.Manual` in `< 50 ms`.

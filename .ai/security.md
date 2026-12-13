@@ -7,7 +7,7 @@ Bulaba enforces defense-in-depth across compile-time build boundaries, runtime s
 1. **Compile-Time Binary Isolation (Build Target A vs. Build Target B)**:
    - Shared-binary runtime toggles are permanently excluded as a security boundary.
    - `build-target-b` omits `profile-a-auto-capable`, compiles out `InputPort`, omits all auto-execution UI (`ui/target-b-companion`), and links only `adapters-hardware-tap`.
-   - **CI Gate (`scripts/verify-binary-symbols.sh`)**: Inspects `build-target-b` with `llvm-nm` / `nm` / `dumpbin` and fails the build if any OS input-injection symbol (`SendInput`, `keybd_event`, `mouse_event`, `SetWindowsHookEx`, `CGEventPost`, `uinput`) is present, while permitting standard TLS/HTTP symbols for companion-device Cloud Mode.
+   - **CI Gate (`scripts/verify-binary-symbols.sh`)**: Inspects `build-target-b` with `llvm-nm` / `nm` / `dumpbin` and fails the build if any OS input-injection symbol (`SendInput`, `keybd_event`, `mouse_event`, `SetWindowsHookEx`, `CGEventPost`, `uinput`) is present, while permitting standard TLS/HTTP symbols for companion-device Cloud Mode. (`build-target-b` must also avoid Tauri plugins/features such as `global-shortcut` that transitively import `SetWindowsHookEx` or `SendInput` on Windows.)
 
 2. **Fail-Closed `Presenting.Auto` Containment (Target A Only)**:
    - Both binaries boot into `Presenting.Manual` with Local Mode (`127.0.0.1`) selected by default.
@@ -23,8 +23,8 @@ Bulaba enforces defense-in-depth across compile-time build boundaries, runtime s
    - All AI outputs are validated against strict JSON schemas (`fail-closed`); malformed payloads or out-of-range coordinates immediately revert the FSM to `Presenting.Manual`.
 
 4. **Consent, Secrets Management & Ephemeral Memory**:
-   - **First-Run Consent Gate**: Explicit operator consent for audio/screen capture (all-party recording compliance) and explicit opt-in before Cloud Mode egress.
-   - **Secrets**: Cloud API keys (Deepgram, OpenAI, Gemini, Claude) and capability-signing keys live exclusively in Windows Credential Manager / OS Keychain—never in `.env` committed to Git, config files, or logs.
+   - **First-Run Consent Gate**: Explicit operator consent for audio/screen capture (all-party recording compliance) and explicit opt-in before Cloud Mode egress. (Biometric dwell/flight profiling and biometric consent workflows are deferred to v2.)
+   - **Secrets & Capability Signing**: Cloud API keys (Deepgram, OpenAI, Gemini, Claude) and capability-signing keys live exclusively in Windows Credential Manager / OS Keychain—never in `.env` committed to Git, config files, or logs. The Rust backend signs and verifies `CapabilityTokenClaims` so WebView2/JS and untrusted AI payloads cannot forge or extend `Presenting.Auto` TTL or `hwnd_allowlist`.
    - **Ephemeral Memory**: Video rings and 10s audio FIFOs remain strictly in volatile RAM and are purged on session end or abort.
 
 5. **Non-Stealth Operational Honesty**:

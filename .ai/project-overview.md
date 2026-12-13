@@ -22,14 +22,14 @@ It defaults to 100% passive, manual delivery (`Presenting.Manual`) across all en
 1. **Compile-Time Isolation Boundaries**:
    - Automated symbol inspection (`llvm-nm` / `nm` / `dumpbin` via `scripts/verify-binary-symbols.sh`) confirms zero OS input-injection symbols (`SendInput`, `keybd_event`, `mouse_event`, `SetWindowsHookEx`, `CGEventPost`, `uinput`) in `build-target-b`, while explicitly permitting standard TLS/HTTP client symbols for companion-device Cloud Mode.
 2. **Strict Core Domain Purity**:
-   - `crates/core-domain` isolates 100% of FSM governance (`Idle -> Capturing -> Inferring -> [Presenting.Manual | Presenting.Auto] -> [Containment.Aborting] -> Idle`), bounded ring buffers, monotonic clock alignment, and execution policies with zero OS or hardware dependencies.
+   - `crates/core-domain` isolates 100% of FSM governance (`Idle -> Capturing -> Inferring -> [Presenting.Manual | Presenting.Auto] -> [Containment.Aborting -> Presenting.Manual | Idle]`), bounded ring buffers, monotonic clock alignment, and execution policies with zero OS or hardware dependencies.
 3. **Fail-Closed Side-Effect Containment (`< 50 ms` Panic Abort)**:
-   - Global panic hotkey (`Ctrl+Shift+Escape` via `RegisterHotKey` / `WH_KEYBOARD_LL`), any foreground `HWND` mismatch between 15–25 character chunks, or an invalid capability token flushes the batch queue and reverts the FSM to `Presenting.Manual` in `< 50 ms`.
+   - Global panic hotkey (`Ctrl+Shift+Escape` via `RegisterHotKey` / `WH_KEYBOARD_LL`), any foreground `HWND` mismatch between 15–25 character chunks, or an invalid capability token enters `Containment.Aborting`, flushes the batch queue, and reverts the FSM to `Presenting.Manual` in `< 50 ms` (or transitions to `Idle` on explicit session dismiss/fatal reset).
 4. **Spatial Grounding Accuracy (`< 3 px`)**:
    - `GetDpiForMonitor` combined with Windows UI Automation (UIA) bounding rectangles or normalized VLM/OCR coordinates achieves `< 3 px` targeting error across `100%–200%` mixed-DPI displays and `80%–125%` Chrome zoom, verified by preflight `HWND` hit-testing.
 5. **End-to-End Latency Budgets (Pre-Buffered Streaming Baseline)**:
    - Hotkey-triggered capture-to-first-presented-tokens `p95`: `< 1.2 s` (Cloud Mode) and `< 2.5 s` (Local Mode).
-   - Continuous VAD-triggered spoken bullet presentation `p95` (measured from end-of-speech using pre-buffered audio): `< 1.8 s`.
+   - Continuous VAD-triggered spoken bullet presentation `p95` (measured from end-of-speech using pre-buffered audio, Cloud Mode / audio-only fast path): `< 1.8 s`.
 6. **A/V Synchronization & Buffer Determinism**:
    - Audio-to-video alignment stays within `±250 ms` on a per-process monotonic clock with zero producer blocking under overload (4-frame drop-oldest video ring + 10-second 16 kHz audio FIFO with `AudioGapMarker`).
 
