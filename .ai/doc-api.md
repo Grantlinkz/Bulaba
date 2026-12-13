@@ -17,8 +17,13 @@ The `ai-router` crate wraps localhost-bound offline models (`127.0.0.1` Ollama /
 | :--- | :--- | :--- | :--- |
 | `GET` | `/healthz` | Liveness check for local AI Router / mock server | Local / Test |
 | `GET` | `/ready` | Readiness check (verifies active Local/Cloud provider reachability & OS Keychain credential status) | Local / Test |
-| `POST` | `/v1/chat/completions` | OpenAI-compatible multimodal inference endpoint (streaming & non-streaming) with strict JSON schema response format | Local (`127.0.0.1`) & Cloud (Opt-In) |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible multimodal inference endpoint (`text` + `image_url`, `ResponseFormat.json_schema`, `choices[].message.content` parsed fail-closed into `AssistantSuggestion`, and SSE `stream: true` chunks) | Local (`127.0.0.1`) & Cloud (Opt-In) |
 | `POST` | `/v1/audio/transcriptions` | OpenAI-compatible STT transcription endpoint for 16 kHz PCM audio segments | Local (`127.0.0.1`) & Cloud (Opt-In) |
+
+### `ai-router` Rust Surface (`crates/ai-router`)
+- `AiRouter`: Implements `core_domain::ports::InferencePort` (panic-free sync/async bridge + `cancel_in_flight()` for `panic_abort`) and exposes async `healthz()`, `ready(mode)`, `infer_async(request)`, and `transcribe_audio(mode, pcm_bytes, language, idempotency_key, request_id)`.
+- `CredentialProvider`: Trait abstracting OS Keychain / Windows Credential Manager secret lookup (`get_secret(key)`).
+- **Security & Containment**: Loopback-only enforcement (`127.0.0.1`, `::1`, `localhost`) in Local Mode, `DomainError::CloudConsentRequired` gate and PII/secret redaction in Cloud Mode, prompt-injection delimiters (`<<<BULABA_UNTRUSTED_OCR_START/END>>>`, `<<<BULABA_UNTRUSTED_TRANSCRIPT_START/END>>>`), and no silent Local-to-Cloud failover without explicit `cloud_consent_confirmed`.
 
 ---
 

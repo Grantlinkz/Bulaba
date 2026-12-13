@@ -34,7 +34,9 @@ struct FakeTokenVerifier {
 impl TokenVerifier for FakeTokenVerifier {
     fn verify(&self, raw_token: &str, now_ms: u64) -> Result<CapabilityTokenClaims, DomainError> {
         if raw_token != self.valid_token {
-            return Err(DomainError::TokenVerification("invalid signature".to_string()));
+            return Err(DomainError::TokenVerification(
+                "invalid signature".to_string(),
+            ));
         }
         if self.claims.expires_at_ms <= now_ms {
             return Err(DomainError::TokenVerification("expired".to_string()));

@@ -58,7 +58,8 @@ impl AvAligner {
     /// Evaluates current A/V alignment using underflow-safe `u64::abs_diff`.
     #[must_use]
     pub fn status(&self) -> AvSyncStatus {
-        let (Some(video_ts), Some(audio_ts)) = (self.last_video_ts_ms, self.last_audio_ts_ms) else {
+        let (Some(video_ts), Some(audio_ts)) = (self.last_video_ts_ms, self.last_audio_ts_ms)
+        else {
             return AvSyncStatus::Empty;
         };
 
