@@ -42,7 +42,9 @@ jobs:
         run: |
           if (Test-Path "Cargo.toml") {
             cargo fmt --all -- --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo clippy --workspace --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             Write-Host "Phase 0: Cargo.toml not yet created; skipping Rust lint/typecheck."
           }
@@ -76,8 +78,13 @@ jobs:
         with:
           components: llvm-tools-preview
 
+      - name: Generate Cargo.lock if absent for audit
+        if: hashFiles('Cargo.toml') != '' && hashFiles('Cargo.lock') == ''
+        shell: pwsh
+        run: cargo generate-lockfile
+
       - name: Audit dependencies (cargo-audit)
-        if: hashFiles('Cargo.lock') != ''
+        if: hashFiles('Cargo.toml') != ''
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}

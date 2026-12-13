@@ -37,7 +37,13 @@ impl InteractiveRect {
         if self.width <= 0 || self.height <= 0 {
             return false;
         }
-        px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
+        let px = px as i64;
+        let py = py as i64;
+        let x0 = self.x as i64;
+        let y0 = self.y as i64;
+        let x1 = x0 + (self.width as i64);
+        let y1 = y0 + (self.height as i64);
+        px >= x0 && px < x1 && py >= y0 && py < y1
     }
 }
 
@@ -149,15 +155,15 @@ pub mod win32 {
 
     use core_domain::DomainError;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetClassNameW,
-        GetCursorPos, GetWindowLongPtrW, RegisterClassW, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP, WS_VISIBLE,
+        GetCursorPos, GetWindowLongPtrW, RegisterClassW, SetLayeredWindowAttributes,
+        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+        LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE,
+        WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
 
     use super::{
@@ -221,6 +227,13 @@ pub mod win32 {
                 None,
             )
             .map_err(|err| DomainError::PortError(format!("CreateWindowExW failed: {err}")))?;
+
+            if let Err(err) = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) {
+                let _ = DestroyWindow(hwnd);
+                return Err(DomainError::PortError(format!(
+                    "SetLayeredWindowAttributes failed: {err}"
+                )));
+            }
 
             let _ = SetWindowPos(
                 hwnd,
@@ -404,8 +417,41 @@ mod tests {
             width: 140,
             height: 40,
         }]);
-        let _ = win32::poll_cursor_and_sync_click_through(hwnd)
-            .expect("poll GetCursorPos and sync WebView2 child WS_EX_TRANSPARENT");
+
+        // Exercise active overlay click-through polling over an interaction interval.
+        for _ in 0..10 {
+            let _ = win32::poll_cursor_and_sync_click_through(hwnd)
+                .expect("poll GetCursorPos and sync WebView2 child WS_EX_TRANSPARENT");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
         win32::destroy_overlay_host_window(hwnd).expect("destroy overlay window");
+
+        let (Some(std_json), Some(f11_json)) = (
+            std::env::var("BULABA_CHROME_TELEMETRY_STANDARD").ok(),
+            std::env::var("BULABA_CHROME_TELEMETRY_F11").ok(),
+        ) else {
+            tracing::warn!(
+                "skipping Chrome focus-loss assertion: browser observation telemetry unavailable \
+                (set BULABA_CHROME_TELEMETRY_STANDARD and BULABA_CHROME_TELEMETRY_F11)"
+            );
+            return;
+        };
+
+        let standard_telemetry: BrowserFocusTelemetry =
+            serde_json::from_str(&std_json).expect("valid standard Chrome telemetry JSON");
+        let f11_telemetry: BrowserFocusTelemetry =
+            serde_json::from_str(&f11_json).expect("valid F11 Chrome telemetry JSON");
+
+        assert!(
+            standard_telemetry.is_zero_focus_loss(),
+            "standard Chrome mode experienced focus disruptions: {:?}",
+            standard_telemetry
+        );
+        assert!(
+            f11_telemetry.is_zero_focus_loss(),
+            "F11 fullscreen Chrome mode experienced focus disruptions: {:?}",
+            f11_telemetry
+        );
     }
 }
