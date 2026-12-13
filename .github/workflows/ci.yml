@@ -98,8 +98,8 @@ jobs:
               if ($matches) {
                 $violations += "Raw stdout/debug macro in $($f.FullName): $($matches.LineNumber -join ', ')"
               }
-              # Check for unredacted sensitive field logging
-              $secretLog = Select-String -Path $f.FullName -Pattern "(tracing::|log::).*(api_key|capability_token|authorization|secret_key|password|raw_transcript)" -CaseSensitive:$false
+              # Check for unredacted sensitive field/key-value logging (e.g. api_key = ..., %api_key, ?secret_key)
+              $secretLog = Select-String -Path $f.FullName -Pattern "(tracing::|log::).*((api_key|capability_token|authorization|secret_key|password|raw_transcript)\s*=|[%?]\s*(api_key|capability_token|authorization|secret_key|password|raw_transcript))" -CaseSensitive:$false
               if ($secretLog) {
                 $violations += "Potential unredacted secret/PII in log macro in $($f.FullName): $($secretLog.LineNumber -join ', ')"
               }
@@ -111,9 +111,9 @@ jobs:
               $_.FullName -notmatch "node_modules" -and $_.FullName -notmatch "\.test\." -and $_.FullName -notmatch "\.spec\."
             }
             foreach ($f in $uiFiles) {
-              $consoleMatches = Select-String -Path $f.FullName -Pattern "\bconsole\.(log|debug|info)\s*\("
+              $consoleMatches = Select-String -Path $f.FullName -Pattern "\bconsole\.(log|debug|info|warn|error)\s*\("
               if ($consoleMatches) {
-                $violations += "Raw console.log/debug/info in $($f.FullName): $($consoleMatches.LineNumber -join ', ')"
+                $violations += "Raw console.* call in $($f.FullName): $($consoleMatches.LineNumber -join ', ')"
               }
             }
           }
@@ -128,6 +128,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          LLVM_TOOLS_BIN="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
+          if [ -d "$LLVM_TOOLS_BIN" ]; then
+            export PATH="$LLVM_TOOLS_BIN:$PATH"
+          fi
           if [ -f "Cargo.toml" ] && [ -d "crates/build-target-b" ]; then
             cargo build --release -p build-target-b
             if [ -f "scripts/verify-binary-symbols.sh" ]; then
@@ -158,6 +162,7 @@ jobs:
           fi
 
           if [ -f "api/openapi/openapi.yaml" ]; then
+            python3 -c "import yaml" 2>/dev/null || pip3 install --quiet pyyaml
             python3 - <<'EOF'
           import sys, yaml
           with open("api/openapi/openapi.yaml", "r", encoding="utf-8") as f:
@@ -177,7 +182,7 @@ jobs:
         run: |
           set -euo pipefail
           CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
-          CONTRACT_TOUCHED=$(echo "$CHANGED" | grep -E '^(crates/(core-domain|ai-router|build-target-a|build-target-b)/src/|api/)' || true)
+          CONTRACT_TOUCHED=$(echo "$CHANGED" | grep -E '^(crates/(core-domain|ai-router|adapters-windows|adapters-hardware-tap|build-target-a|build-target-b)/src/|api/)' || true)
           if [ -n "$CONTRACT_TOUCHED" ]; then
             DOC_UPDATED=$(echo "$CHANGED" | grep -E '^(\.ai/doc-api\.md|api/openapi/openapi\.yaml)$' || true)
             if [ -z "$DOC_UPDATED" ]; then
