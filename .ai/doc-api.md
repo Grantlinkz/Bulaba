@@ -57,10 +57,15 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 
 | Port Trait | Availability | Responsibility |
 | :--- | :--- | :--- |
-| `ScreenPort` | Target A & Target B | Captures frames into the 4-frame drop-oldest video ring with monotonic timestamps. |
-| `AudioPort` | Target A & Target B | Captures 16 kHz PCM audio into the 10s FIFO, emitting `AudioGapMarker` on overflow. |
-| `InferencePort` | Target A & Target B | Streams prompts/audio to `ai-router` with prompt-injection delimiters and fail-closed schema validation. |
-| `InputPort` | **Target A ONLY** (`#[cfg(feature = "profile-a-auto-capable")]`) | Executes preflight `HWND` hit-testing, 15–25 char chunked typing with 25–65 ms jitter, and `< 50 ms` panic abort. **Compiled out in Target B.** |
+| `TokenVerifier` | Target A & Target B | `fn verify(&self, raw_token: &str, now_ms: u64) -> Result<CapabilityTokenClaims, DomainError>` — Verifies signed capability tokens without exposing signing keys to `core-domain`. |
+| `ScreenPort` | Target A & Target B | `fn capture_frame(&mut self, now_ms: u64) -> Result<VideoFrame, DomainError>` — Captures frames into the 4-frame drop-oldest video ring with monotonic timestamps. |
+| `AudioPort` | Target A & Target B | `fn read_pcm_samples(&mut self, now_ms: u64) -> Result<Vec<i16>, DomainError>` — Captures 16 kHz mono PCM audio into the 10s FIFO, emitting `AudioGapMarker` on overflow. |
+| `InferencePort` | Target A & Target B | `fn infer(&mut self, request: &InferenceRequest) -> Result<AssistantSuggestion, DomainError>` — Streams prompts/audio to `ai-router` with prompt-injection delimiters and fail-closed schema validation. |
+| `InputPort` | **Target A ONLY** (`#[cfg(feature = "profile-a-auto-capable")]`) | `foreground_hwnd(&self) -> Result<u64, DomainError>`, `preflight_hit_test(&self, action: &ProposedAction, allowlist: &[u64]) -> Result<u64, DomainError>`, `send_text_chunk(&mut self, hwnd: u64, chunk: &str) -> Result<(), DomainError>`, `send_click(&mut self, hwnd: u64, coords: NormalizedCoords) -> Result<(), DomainError>`, `abort_and_flush(&mut self) -> Result<(), DomainError>`. **Compiled out in Target B.** |
+
+### Core Domain Abort & Error Taxonomy (`crates/core-domain/src/lib.rs`)
+- `AbortReason`: `PanicHotkey` (`"panic_hotkey"`), `HwndMismatch` (`"hwnd_mismatch"`), `InvalidToken` (`"invalid_token"`), `SchemaFail` (`"schema_fail"`).
+- `DomainError`: `ConsentRequired`, `CloudConsentRequired`, `InvalidTransition { from, event }`, `SchemaValidation(String)`, `TokenVerification(String)`, `HwndMismatch { actual }`, `EmptyBatchPayload`, `AutoCapabilityDisabled`, `PortError(String)`, `ContainmentAbort(AbortReason)`.
 
 ---
 
