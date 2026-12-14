@@ -88,6 +88,12 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 - `issue_capability_token(target_hwnd_allowlist)` $\rightarrow$ Verifies Windows accessibility/input permissions (`os_input_permission_ready`, fail-closed until Phase 5) and mints a short-lived, session-scoped HMAC-SHA256 signed `CapabilityToken` via `HmacCapabilityAuthority` (signing key stays in OS Keychain / backend memory).
 - `enable_auto_mode(capability_token, target_hwnd_allowlist)` $\rightarrow$ Transitions to `Presenting.Auto` only if UI toggle + OS accessibility/input permission + valid signed capability token all pass.
 
+### Target B (`build-target-b`) Read-Only Companion Commands & Hardware Tap Adapters
+- **Compile-Time Isolation**: `build-target-b` omits `profile-a-auto-capable`, `InputPort`, `issue_capability_token`, `enable_auto_mode`, and `update_overlay_interactive_rects`.
+- `get_session_state`, `grant_capture_consent(accepted)`, `set_ai_mode(mode, consent_confirmed)`, `trigger_capture()`, `panic_abort()` $\rightarrow$ Same fail-closed semantics as Target A with `os_input_permission_ready: false`.
+- `get_hardware_tap_status()` $\rightarrow$ Returns `HardwareTapReport` (`status`: `HardwareTapStatus` = `"ready" | "no_signal" | "hdcp_black_frame" | "signal_degraded" | "audio_missing"`, `edid_splitter_locked`, `uvc_device_present`, `uac_device_present`, `consecutive_degraded_frames`, `last_updated_ms`).
+- **`adapters-hardware-tap`**: Provides `HardwareTapScreenAdapter` (`ScreenPort`, 4-frame drop-oldest ring + HDCP black-frame detection), `HardwareTapAudioAdapter` (`AudioPort`, 10s 16 kHz PCM FIFO + `AudioGapMarker`), and `HardwareCredentialProvider` (`CredentialProvider` via `Win32_Security_Credentials` only, plus non-Windows fallback).
+
 ### Tauri Events (Backend $\rightarrow$ UI)
 - `fsm://state-changed` — Emits `FsmStateChangedEvent { snapshot }` with sanitized FSM transitions and abort reasons.
 - `ai://suggestion-ready` — Emits validated `AssistantSuggestion` payloads to `ui/shared`.
