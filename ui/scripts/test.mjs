@@ -4,6 +4,7 @@ const major = Number(process.versions.node.split(".")[0]);
 const testFiles = [
   "shared/src/components.test.ts",
   "target-a-overlay/src/overlayController.test.ts",
+  "target-b-companion/src/companionController.test.ts",
 ];
 
 if (major >= 22) {

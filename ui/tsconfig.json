@@ -15,5 +15,5 @@
     "forceConsistentCasingInFileNames": true,
     "lib": ["ES2022", "DOM"]
   },
-  "include": ["shared/**/*.ts", "target-a-overlay/**/*.ts"]
+  "include": ["shared/**/*.ts", "target-a-overlay/**/*.ts", "target-b-companion/**/*.ts"]
 }

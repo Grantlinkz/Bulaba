@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-const ROOTS = ["shared", "target-a-overlay"];
+const ROOTS = ["shared", "target-a-overlay", "target-b-companion"];
 const CONSOLE_RE = /\bconsole\.(log|debug|info|warn|error)\s*\(/;
 const ANY_RE = /:\s*any\b|\bas\s+any\b/;
 

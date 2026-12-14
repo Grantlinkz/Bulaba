@@ -4,7 +4,9 @@ members = [
     "crates/core-domain",
     "crates/ai-router",
     "crates/adapters-windows",
+    "crates/adapters-hardware-tap",
     "crates/build-target-a",
+    "crates/build-target-b",
 ]
 
 [workspace.package]

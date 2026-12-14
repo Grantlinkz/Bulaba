@@ -68,3 +68,19 @@ export interface IssuedCapabilityToken {
   expires_at_ms: number;
   hwnd_allowlist: number[];
 }
+
+export type HardwareTapStatus =
+  | "ready"
+  | "no_signal"
+  | "hdcp_black_frame"
+  | "signal_degraded"
+  | "audio_missing";
+
+export interface HardwareTapReport {
+  status: HardwareTapStatus;
+  edid_splitter_locked: boolean;
+  uvc_device_present: boolean;
+  uac_device_present: boolean;
+  consecutive_degraded_frames: number;
+  last_updated_ms: number;
+}
