@@ -1,0 +1,36 @@
+[package]
+name = "build-target-a"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Build Target A: Windows Same-OS Overlay host (Tauri v2, profile-a-auto-capable)"
+
+[features]
+default = []
+profile-a-auto-capable = [
+    "core-domain/profile-a-auto-capable",
+    "ai-router/profile-a-auto-capable",
+]
+
+[dependencies]
+core-domain = { path = "../core-domain", features = ["profile-a-auto-capable"] }
+ai-router = { path = "../ai-router", features = ["profile-a-auto-capable"] }
+adapters-windows = { path = "../adapters-windows" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tauri = { version = "2", features = [] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+getrandom = "0.2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+axum = { version = "0.7", features = ["multipart"] }

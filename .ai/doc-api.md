@@ -77,20 +77,21 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 ## 4. Tauri v2 IPC Commands & Events
 
 ### Target A (`build-target-a`) & Shared Commands
-- `get_session_state` $\rightarrow$ Returns current FSM state (`Idle`, `Capturing`, `Inferring`, `Presenting.Manual`, `Presenting.Auto`, `Containment.Aborting`), active AI mode (`Local` | `Cloud`), and consent status.
-- `grant_capture_consent(accepted)` $\rightarrow$ Records explicit first-run operator consent for audio/screen capture (required for all-party recording compliance before leaving `Idle`).
+- `get_session_state` $\rightarrow$ Returns `SessionStateSnapshot` (`session_id`, `state`, `ai_mode`, `capture_consent_granted`, `cloud_consent_granted`, `os_input_permission_ready`, `abort_reason`).
+- `grant_capture_consent(accepted)` $\rightarrow$ Records explicit first-run operator consent for audio/screen capture (required for all-party recording compliance before leaving `Idle`; revoking purges ephemeral media buffers).
 - `set_ai_mode(mode, consent_confirmed)` $\rightarrow$ Switches between `Local` (default) and `Cloud` (requires explicit opt-in + OS Keychain credential).
 - `trigger_capture()` $\rightarrow$ Hotkey-triggered capture-to-inference flow.
-- `panic_abort()` $\rightarrow$ Immediately flushes batch queue and reverts FSM to `Presenting.Manual` (`< 50 ms`).
+- `panic_abort()` $\rightarrow$ Immediately purges `VideoRingBuffer` / `AudioFifoBuffer`, cancels in-flight AI requests, and reverts FSM to `Presenting.Manual` (`< 50 ms`), returning `PanicAbortResult`.
+- `update_overlay_interactive_rects(rects)` $\rightarrow$ Reports UI `[data-interactive="true"]` screen-space `InteractiveRect`s to the Win32 `OverlayClickThroughController` so non-control regions remain click-through.
 
 ### Target A Exclusive Commands (`profile-a-auto-capable`)
-- `issue_capability_token(target_hwnd_allowlist)` $\rightarrow$ Verifies Windows accessibility/input permissions and mints a short-lived, session-scoped signed `CapabilityToken` (signing key stays in OS Keychain / backend memory).
+- `issue_capability_token(target_hwnd_allowlist)` $\rightarrow$ Verifies Windows accessibility/input permissions (`os_input_permission_ready`, fail-closed until Phase 5) and mints a short-lived, session-scoped HMAC-SHA256 signed `CapabilityToken` via `HmacCapabilityAuthority` (signing key stays in OS Keychain / backend memory).
 - `enable_auto_mode(capability_token, target_hwnd_allowlist)` $\rightarrow$ Transitions to `Presenting.Auto` only if UI toggle + OS accessibility/input permission + valid signed capability token all pass.
 
 ### Tauri Events (Backend $\rightarrow$ UI)
-- `fsm://state-changed` — Emits sanitized FSM transitions and abort reasons.
+- `fsm://state-changed` — Emits `FsmStateChangedEvent { snapshot }` with sanitized FSM transitions and abort reasons.
 - `ai://suggestion-ready` — Emits validated `AssistantSuggestion` payloads to `ui/shared`.
-- `media://av-sync-status` — Emits `±250 ms` alignment health and `AudioGapMarker` notifications.
+- `media://av-sync-status` — Emits `AvSyncStatusEvent` (`status`, `drift_ms`, `abs_drift_ms`, `gap_marker_detected`, buffer lengths/overflows) for `±250 ms` alignment health and `AudioGapMarker` VAD resets (`VadDetector`).
 
 ---
 

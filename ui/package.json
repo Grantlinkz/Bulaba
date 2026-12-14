@@ -1,0 +1,13 @@
+{
+  "name": "bulaba-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "node scripts/lint.mjs",
+    "typecheck": "node scripts/typecheck.mjs",
+    "test": "node scripts/test.mjs",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {}
+}
