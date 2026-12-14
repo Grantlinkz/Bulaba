@@ -250,6 +250,39 @@ pub mod win32 {
         }
     }
 
+    /// Applies `WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW`
+    /// and advisory `WDA_EXCLUDEFROMCAPTURE` to an existing host window handle.
+    pub fn attach_overlay_styles_raw(hwnd_raw: isize) -> Result<(), DomainError> {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        // SAFETY: Caller passes a valid Tauri/Win32 host HWND.
+        unsafe {
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let desired = current
+                | WS_EX_NOACTIVATE.0 as isize
+                | WS_EX_TOPMOST.0 as isize
+                | WS_EX_LAYERED.0 as isize
+                | WS_EX_TOOLWINDOW.0 as isize;
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        apply_advisory_capture_exclusion(hwnd);
+        Ok(())
+    }
+
+    /// Raw-HWND wrapper for [`poll_cursor_and_sync_click_through`].
+    pub fn poll_cursor_and_sync_click_through_raw(hwnd_raw: isize) -> Result<bool, DomainError> {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        poll_cursor_and_sync_click_through(hwnd)
+    }
+
     /// Destroys the Win32 overlay host window.
     pub fn destroy_overlay_host_window(hwnd: HWND) -> Result<(), DomainError> {
         // SAFETY: Caller passes a valid HWND created by `create_overlay_host_window`.

@@ -1,6 +1,10 @@
 //! Non-blocking bounded media buffers kept strictly in volatile RAM.
 
+pub mod vad;
+
 use std::collections::VecDeque;
+
+pub use vad::{drain_fifo_into_vad, VadConfig, VadDetector, VadEvent, VadState};
 
 /// Fixed capacity of the drop-oldest video ring buffer.
 pub const VIDEO_RING_CAPACITY: usize = 4;
