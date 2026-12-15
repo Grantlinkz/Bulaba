@@ -55,4 +55,77 @@ describe("OverlayAppController", () => {
     assert.ok(html.includes('data-action="toggle-auto" disabled'));
     assert.ok(html.includes('data-action="panic-abort"'));
   });
+
+  it("enables gated Auto mode with allowlisted HWND and surfaces containment abort reasons", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    let currentAbortReason: string | null = null;
+    let currentState = "Presenting.Manual";
+    const transport: IpcTransport = {
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        calls.push({ cmd, args });
+        if (cmd === "get_session_state") {
+          return {
+            session_id: "s-auto",
+            state: currentState,
+            ai_mode: "local",
+            capture_consent_granted: true,
+            cloud_consent_granted: false,
+            os_input_permission_ready: true,
+            abort_reason: currentAbortReason,
+          } as T;
+        }
+        if (cmd === "list_target_windows") {
+          return [
+            {
+              hwnd: 4040,
+              title: "Browser",
+              class_name: "Chrome_WidgetWin_1",
+              rect: { left: 0, top: 0, right: 1280, bottom: 720 },
+              is_visible: true,
+              is_minimized: false,
+            },
+          ] as T;
+        }
+        if (cmd === "issue_capability_token") {
+          return {
+            capability_token: "signed-tok-1",
+            expires_at_ms: 999999,
+            hwnd_allowlist: [4040],
+          } as T;
+        }
+        if (cmd === "enable_auto_mode") {
+          currentState = "Presenting.Auto";
+          return {
+            session_id: "s-auto",
+            state: currentState,
+            ai_mode: "local",
+            capture_consent_granted: true,
+            cloud_consent_granted: false,
+            os_input_permission_ready: true,
+            abort_reason: null,
+          } as T;
+        }
+        return undefined as T;
+      },
+    };
+
+    const controller = new OverlayAppController(new TargetAIpcClient(transport));
+    await controller.refreshState();
+    await controller.refreshTargetWindows();
+    controller.selectTargetHwnd(4040);
+
+    const htmlReady = controller.render();
+    assert.ok(!htmlReady.includes('data-action="toggle-auto" disabled'));
+    assert.ok(htmlReady.includes("Browser (HWND 4040)"));
+
+    const autoSnap = await controller.enableAutoMode();
+    assert.equal(autoSnap.state, "Presenting.Auto");
+
+    currentState = "Presenting.Manual";
+    currentAbortReason = "hwnd_mismatch";
+    await controller.refreshState();
+    const htmlAbort = controller.render();
+    assert.ok(htmlAbort.includes('data-abort-reason="hwnd_mismatch"'));
+    assert.ok(htmlAbort.includes("Foreground HWND Mismatch"));
+  });
 });

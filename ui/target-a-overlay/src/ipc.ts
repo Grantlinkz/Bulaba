@@ -3,7 +3,9 @@ import type {
   InteractiveRect,
   IssuedCapabilityToken,
   PanicAbortResult,
+  ProposedAction,
   SessionStateSnapshot,
+  TargetWindowInfo,
 } from "../../shared/src/types.ts";
 
 export interface IpcTransport {
@@ -75,5 +77,17 @@ export class TargetAIpcClient {
 
   updateOverlayInteractiveRects(rects: InteractiveRect[]): Promise<void> {
     return this.transport.invoke<void>("update_overlay_interactive_rects", { rects });
+  }
+
+  listTargetWindows(): Promise<TargetWindowInfo[]> {
+    return this.transport.invoke<TargetWindowInfo[]>("list_target_windows");
+  }
+
+  getForegroundHwnd(): Promise<number> {
+    return this.transport.invoke<number>("get_foreground_hwnd");
+  }
+
+  executeAutoAction(action: ProposedAction): Promise<SessionStateSnapshot> {
+    return this.transport.invoke<SessionStateSnapshot>("execute_auto_action", { action });
   }
 }

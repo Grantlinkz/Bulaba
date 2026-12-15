@@ -61,6 +61,23 @@ export interface PanicAbortResult {
   snapshot: SessionStateSnapshot;
   panic_abort_latency_ms: number;
   buffers_purged: boolean;
+  cleanup_error?: string;
+}
+
+export interface PixelRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface TargetWindowInfo {
+  hwnd: number;
+  title: string;
+  class_name: string;
+  rect: PixelRect;
+  is_visible: boolean;
+  is_minimized: boolean;
 }
 
 export interface IssuedCapabilityToken {

@@ -10,7 +10,9 @@ import type {
   AssistantSuggestion,
   AvSyncStatusEvent,
   InteractiveRect,
+  ProposedAction,
   SessionStateSnapshot,
+  TargetWindowInfo,
 } from "../../shared/src/types.ts";
 import type { TargetAIpcClient } from "./ipc.ts";
 
@@ -47,19 +49,64 @@ export function collectInteractiveRects(
   return rects;
 }
 
+function formatAbortReason(reason: string): string {
+  switch (reason) {
+    case "panic_hotkey":
+      return "Panic Hotkey (Ctrl+Shift+Esc) — reverted to Presenting.Manual";
+    case "hwnd_mismatch":
+      return "Foreground HWND Mismatch — input aborted with zero chars leaked";
+    case "invalid_token":
+      return "Capability Token Invalid/Expired — reverted to Presenting.Manual";
+    case "schema_fail":
+      return "AI Output Schema Violation — fail-closed to Presenting.Manual";
+    default:
+      return reason;
+  }
+}
+
 export function renderOverlayHtml(
   snapshot: SessionStateSnapshot,
   suggestion: AssistantSuggestion | null,
   avSync: AvSyncStatusEvent | null,
+  targetWindows: TargetWindowInfo[] = [],
+  selectedHwnd: number | null = null,
 ): string {
-  const autoDisabled = !snapshot.os_input_permission_ready ? "disabled" : "";
-  const autoTitle = snapshot.os_input_permission_ready
-    ? "Enable gated Presenting.Auto"
-    : "Presenting.Auto requires Phase 5 OS input preflight";
+  const autoReady = snapshot.os_input_permission_ready && selectedHwnd !== null;
+  const autoDisabled = !autoReady ? "disabled" : "";
+  const autoTitle = !snapshot.os_input_permission_ready
+    ? "Presenting.Auto requires Windows OS input preflight"
+    : selectedHwnd === null
+      ? "Select an allowlisted target HWND first"
+      : "Enable gated Presenting.Auto";
 
   const syncLine = avSync
     ? `A/V Sync: ${escapeHtml(avSync.status)} (${avSync.drift_ms} ms)`
     : "A/V Sync: waiting";
+
+  const abortBanner = snapshot.abort_reason
+    ? `<section class="interactive-panel" data-interactive="true" data-role="containment-banner" data-abort-reason="${escapeHtml(snapshot.abort_reason)}">
+        <strong>Containment:</strong> ${escapeHtml(formatAbortReason(snapshot.abort_reason))}
+      </section>`
+    : "";
+
+  const windowOptions = targetWindows
+    .map((win) => {
+      const selected = win.hwnd === selectedHwnd ? "selected" : "";
+      return `<option value="${win.hwnd}" ${selected}>${escapeHtml(win.title)} (HWND ${win.hwnd})</option>`;
+    })
+    .join("");
+
+  const allowlistPicker = snapshot.os_input_permission_ready
+    ? `<section class="interactive-panel" data-interactive="true" data-role="hwnd-allowlist">
+        <label>Target HWND:
+          <select data-action="select-target-hwnd">
+            <option value="">-- Select Target Window --</option>
+            ${windowOptions}
+          </select>
+        </label>
+        <button type="button" data-action="refresh-windows">Refresh</button>
+      </section>`
+    : "";
 
   const suggestionHtml = suggestion
     ? renderTalkingPointCards(suggestion)
@@ -77,6 +124,8 @@ export function renderOverlayHtml(
         <button type="button" class="panic" data-action="panic-abort">Panic Abort</button>
       </div>
     </section>
+    ${abortBanner}
+    ${allowlistPicker}
     ${renderCaptureConsentGate(snapshot.capture_consent_granted)}
     ${renderAiModeSwitcher(snapshot.ai_mode, snapshot.cloud_consent_granted)}
     ${suggestionHtml}
@@ -95,6 +144,8 @@ export class OverlayAppController {
   };
   private suggestion: AssistantSuggestion | null = null;
   private avSync: AvSyncStatusEvent | null = null;
+  private targetWindows: TargetWindowInfo[] = [];
+  private selectedHwnd: number | null = null;
   private readonly ipc: TargetAIpcClient;
   readonly logger = new StructuredLogger();
 
@@ -106,8 +157,53 @@ export class OverlayAppController {
     return this.snapshot;
   }
 
+  getTargetWindows(): TargetWindowInfo[] {
+    return this.targetWindows;
+  }
+
+  getSelectedHwnd(): number | null {
+    return this.selectedHwnd;
+  }
+
+  selectTargetHwnd(hwnd: number | null): void {
+    this.selectedHwnd = hwnd;
+  }
+
   async refreshState(): Promise<SessionStateSnapshot> {
     this.snapshot = await this.ipc.getSessionState();
+    return this.snapshot;
+  }
+
+  async refreshTargetWindows(): Promise<TargetWindowInfo[]> {
+    this.targetWindows = await this.ipc.listTargetWindows();
+    if (
+      this.selectedHwnd !== null &&
+      !this.targetWindows.some((w) => w.hwnd === this.selectedHwnd)
+    ) {
+      this.selectedHwnd = null;
+    }
+    return this.targetWindows;
+  }
+
+  async enableAutoMode(): Promise<SessionStateSnapshot> {
+    if (!this.snapshot.os_input_permission_ready) {
+      throw new Error("OS input permission preflight is not ready");
+    }
+    if (this.selectedHwnd === null) {
+      throw new Error("Target HWND must be selected before enabling Presenting.Auto");
+    }
+    const allowlist = [this.selectedHwnd];
+    const issued = await this.ipc.issueCapabilityToken(allowlist);
+    this.snapshot = await this.ipc.enableAutoMode(issued.capability_token, allowlist);
+    this.logger.log("info", "auto_mode_enabled", {
+      allowlist_len: allowlist.length,
+      expires_at_ms: issued.expires_at_ms,
+    });
+    return this.snapshot;
+  }
+
+  async executeAutoAction(action: ProposedAction): Promise<SessionStateSnapshot> {
+    this.snapshot = await this.ipc.executeAutoAction(action);
     return this.snapshot;
   }
 
@@ -157,6 +253,12 @@ export class OverlayAppController {
   }
 
   render(): string {
-    return renderOverlayHtml(this.snapshot, this.suggestion, this.avSync);
+    return renderOverlayHtml(
+      this.snapshot,
+      this.suggestion,
+      this.avSync,
+      this.targetWindows,
+      this.selectedHwnd,
+    );
   }
 }

@@ -9,14 +9,21 @@ pub mod token;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use adapters_windows::input::{
+    get_foreground_hwnd_raw, list_target_windows as list_windows_win32, preflight_os_input_ready,
+    InterruptibleAbortSignal, PanicHotkeyListener, TargetWindowInfo, WindowsInputAdapter,
+};
 use adapters_windows::overlay::InteractiveRect;
 use adapters_windows::WindowsCredentialProvider;
 use ai_router::{AiRouter, AiRouterConfig};
 use core_domain::clock::MonotonicClock;
-use core_domain::fsm::{FsmEvent, FsmState, SessionFsm};
-use core_domain::ports::{AiMode, AssistantSuggestion, InferenceRequest};
+use core_domain::fsm::{FsmEvent, FsmState, PresentingMode, SessionFsm};
+use core_domain::policy::{BatchStepOutcome, StatefulBatchDispatcher};
+use core_domain::ports::{
+    ActionType, AiMode, AssistantSuggestion, InferenceRequest, InputPort, ProposedAction,
+};
 use core_domain::router::{Modality, Persona, PromptRouter};
-use core_domain::DomainError;
+use core_domain::{AbortReason, DomainError};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 use tokio::sync::RwLock;
@@ -77,6 +84,9 @@ pub struct AppState {
     pub ai_mode_lock: tokio::sync::Mutex<()>,
     pub token_authority: Arc<HmacCapabilityAuthority>,
     pub clock: Arc<StdMonotonicClock>,
+    pub input_abort_signal: InterruptibleAbortSignal,
+    pub input_adapter: Mutex<WindowsInputAdapter>,
+    os_input_ready_override: Option<bool>,
     trace_counter: AtomicU64,
 }
 
@@ -89,14 +99,46 @@ impl AppState {
             credentials.as_ref(),
         )?);
         let router = AiRouter::new(AiRouterConfig::default(), credentials)?;
-        Self::with_components(session_id, router, token_authority)
+        let abort_signal = InterruptibleAbortSignal::new();
+        let adapter = WindowsInputAdapter::new(abort_signal.clone());
+        Self::with_components_and_input(
+            session_id,
+            router,
+            token_authority,
+            abort_signal,
+            adapter,
+            None,
+        )
     }
 
-    /// Initializes `AppState` with explicit router and token authority (used in tests).
+    /// Initializes `AppState` with explicit router and token authority (used in tests;
+    /// defaults `os_input_permission_ready` to `false` for deterministic CI).
     pub fn with_components(
         session_id: impl Into<String>,
         router: AiRouter,
         token_authority: Arc<HmacCapabilityAuthority>,
+    ) -> Result<Self, DomainError> {
+        let abort_signal = InterruptibleAbortSignal::new();
+        let adapter = WindowsInputAdapter::new(abort_signal.clone());
+        Self::with_components_and_input(
+            session_id,
+            router,
+            token_authority,
+            abort_signal,
+            adapter,
+            Some(false),
+        )
+    }
+
+    /// Initializes `AppState` with explicit input adapter and optional OS-readiness override
+    /// for deterministic headless testing of `Presenting.Auto` and containment.
+    pub fn with_components_and_input(
+        session_id: impl Into<String>,
+        router: AiRouter,
+        token_authority: Arc<HmacCapabilityAuthority>,
+        input_abort_signal: InterruptibleAbortSignal,
+        input_adapter: WindowsInputAdapter,
+        os_input_ready_override: Option<bool>,
     ) -> Result<Self, DomainError> {
         let session_id = session_id.into();
         Ok(Self {
@@ -106,6 +148,9 @@ impl AppState {
             ai_mode_lock: tokio::sync::Mutex::new(()),
             token_authority,
             clock: Arc::new(StdMonotonicClock::new()),
+            input_abort_signal,
+            input_adapter: Mutex::new(input_adapter),
+            os_input_ready_override,
             session_id,
             trace_counter: AtomicU64::new(1),
         })
@@ -118,11 +163,12 @@ impl AppState {
         format!("{}-trace-{seq}", self.session_id)
     }
 
-    /// Phase 3 invariant: OS input permission/preflight (`InputPort` + `GetDpiForMonitor` + UIA)
-    /// remains fail-closed until Phase 5.
+    /// Verifies Windows OS input / UIA COM / desktop readiness (fail-closed `false` on
+    /// non-Windows or initialization failure; deterministic override in tests).
     #[must_use]
-    pub const fn os_input_permission_ready(&self) -> bool {
-        false
+    pub fn os_input_permission_ready(&self) -> bool {
+        self.os_input_ready_override
+            .unwrap_or_else(preflight_os_input_ready)
     }
 
     /// Returns a sanitized snapshot of the current FSM state.
@@ -131,7 +177,11 @@ impl AppState {
             .fsm
             .lock()
             .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
-        Ok(snapshot_from_fsm(&self.session_id, &fsm, self.os_input_permission_ready()))
+        Ok(snapshot_from_fsm(
+            &self.session_id,
+            &fsm,
+            self.os_input_permission_ready(),
+        ))
     }
 
     /// Purges all ephemeral media buffers and cancels any in-flight AI request.
@@ -148,16 +198,23 @@ impl AppState {
         }
     }
 
-    /// Executes `panic_abort` synchronously in `< 50 ms`, purging buffers and reverting to `Presenting.Manual`.
+    /// Executes `panic_abort` synchronously in `< 50 ms`, flushing input, purging buffers,
+    /// and reverting to `Presenting.Manual`.
     pub fn execute_panic_abort(&self) -> Result<PanicAbortResult, DomainError> {
         let start_ms = self.clock.now_ms();
-        let cleanup_res = self.purge_ephemeral_media();
+        self.input_abort_signal.trigger_abort();
+        let input_flush_res = match self.input_adapter.lock() {
+            Ok(mut input) => input.abort_and_flush().map_err(|e| e.to_string()),
+            Err(_) => Err("input adapter mutex poisoned".to_string()),
+        };
+        let media_cleanup_res = self.purge_ephemeral_media();
 
         let snapshot = {
             let mut fsm = self
                 .fsm
                 .lock()
                 .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
+            fsm.policy_gate_mut().trigger_panic();
             let _ = fsm.apply(FsmEvent::PanicAbort, None)?;
             if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
                 let _ = fsm.apply(
@@ -171,11 +228,18 @@ impl AppState {
         };
 
         let latency_ms = self.clock.now_ms().saturating_sub(start_ms);
-        let buffers_purged = cleanup_res.is_ok();
-        let cleanup_error = cleanup_res.err();
+        let buffers_purged = media_cleanup_res.is_ok();
+        let cleanup_error = match (media_cleanup_res.err(), input_flush_res.err()) {
+            (Some(m), Some(i)) => Some(format!("{m}; {i}")),
+            (Some(m), None) => Some(m),
+            (None, Some(i)) => Some(i),
+            (None, None) => None,
+        };
         tracing::warn!(
             session_id = %self.session_id,
             bulaba_panic_abort_latency_ms = latency_ms,
+            bulaba_containment_aborts_total = 1u64,
+            abort_reason = AbortReason::PanicHotkey.as_str(),
             buffers_purged = buffers_purged,
             state = %snapshot.state,
             "panic_abort executed"
@@ -187,6 +251,217 @@ impl AppState {
             buffers_purged,
             cleanup_error,
         })
+    }
+
+    /// Validates `target_hwnd_allowlist` against the verified capability token claims and
+    /// transitions `SessionFsm` into `Presenting.Auto` fail-closed.
+    pub fn enable_auto_mode_with_token(
+        &self,
+        capability_token: String,
+        target_hwnd_allowlist: Vec<u64>,
+    ) -> Result<SessionStateSnapshot, DomainError> {
+        if target_hwnd_allowlist.is_empty() {
+            return Err(DomainError::TokenVerification(
+                "target_hwnd_allowlist must not be empty".to_string(),
+            ));
+        }
+
+        let now_ms = self.clock.now_ms();
+        let mut fsm = self
+            .fsm
+            .lock()
+            .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
+        fsm.apply(
+            FsmEvent::RequestAutoMode {
+                ui_toggle: true,
+                os_permission_ok: self.os_input_permission_ready(),
+                raw_token: capability_token,
+                now_ms,
+            },
+            Some(self.token_authority.as_ref()),
+        )?;
+
+        let claims_allowlist_ok = fsm.policy_gate().active_claims().is_some_and(|claims| {
+            target_hwnd_allowlist
+                .iter()
+                .all(|hwnd| claims.hwnd_allowlist.contains(hwnd))
+        });
+
+        if !claims_allowlist_ok {
+            let _ = fsm.apply(FsmEvent::InvalidToken, None);
+            if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
+                let _ = fsm.apply(
+                    FsmEvent::ContainmentCompleted {
+                        revert_to_idle: false,
+                    },
+                    None,
+                );
+            }
+            tracing::warn!(
+                session_id = %self.session_id,
+                bulaba_containment_aborts_total = 1u64,
+                abort_reason = AbortReason::InvalidToken.as_str(),
+                "enable_auto_mode allowlist mismatch against token claims"
+            );
+            return Err(DomainError::ContainmentAbort(AbortReason::InvalidToken));
+        }
+
+        Ok(snapshot_from_fsm(
+            &self.session_id,
+            &fsm,
+            self.os_input_permission_ready(),
+        ))
+    }
+
+    /// Executes a validated [`ProposedAction`] (`Click` or `TypeText`) in `Presenting.Auto`,
+    /// bound strictly to `SessionFsm::policy_gate_mut()`, reverting to `Presenting.Manual`
+    /// on any containment failure.
+    pub fn execute_auto_action(
+        &self,
+        action: &ProposedAction,
+    ) -> Result<SessionStateSnapshot, DomainError> {
+        if !self.os_input_permission_ready() {
+            return Err(DomainError::AutoCapabilityDisabled);
+        }
+        action.validate()?;
+
+        let mut fsm = self
+            .fsm
+            .lock()
+            .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
+
+        if fsm.state() != FsmState::Presenting(PresentingMode::Auto) {
+            return Err(DomainError::InvalidTransition {
+                from: fsm.state().label().to_string(),
+                event: "ExecuteAutoAction".to_string(),
+            });
+        }
+
+        let Some(allowlist) = fsm
+            .policy_gate()
+            .active_claims()
+            .map(|c| c.hwnd_allowlist.clone())
+        else {
+            let _ = fsm.apply(FsmEvent::InvalidToken, None);
+            let _ = fsm.apply(
+                FsmEvent::ContainmentCompleted {
+                    revert_to_idle: false,
+                },
+                None,
+            );
+            return Err(DomainError::ContainmentAbort(AbortReason::InvalidToken));
+        };
+
+        self.input_abort_signal.reset();
+        let mut input = self
+            .input_adapter
+            .lock()
+            .map_err(|_| DomainError::PortError("input adapter mutex poisoned".to_string()))?;
+
+        let target_hwnd = match input.preflight_hit_test(action, &allowlist) {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                let _ = input.abort_and_flush();
+                let reason = abort_reason_from_domain_error(&err);
+                apply_containment_revert(&mut fsm, reason);
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    bulaba_containment_aborts_total = 1u64,
+                    abort_reason = reason.as_str(),
+                    error = %err,
+                    "preflight_hit_test failed closed"
+                );
+                return Err(err);
+            }
+        };
+
+        match action.action_type {
+            ActionType::Click => {
+                let coords = action.normalized_coords.ok_or_else(|| {
+                    DomainError::SchemaValidation(
+                        "click action requires normalized_coords".to_string(),
+                    )
+                })?;
+                if let Err(err) = input.send_click(target_hwnd, coords) {
+                    let _ = input.abort_and_flush();
+                    let reason = abort_reason_from_domain_error(&err);
+                    apply_containment_revert(&mut fsm, reason);
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        bulaba_containment_aborts_total = 1u64,
+                        abort_reason = reason.as_str(),
+                        error = %err,
+                        "send_click failed closed"
+                    );
+                    return Err(err);
+                }
+            }
+            ActionType::TypeText => {
+                let text = action.text_payload.as_deref().ok_or_else(|| {
+                    DomainError::SchemaValidation(
+                        "type_text action requires text_payload".to_string(),
+                    )
+                })?;
+                let mut dispatcher =
+                    StatefulBatchDispatcher::new_for_gate(text, fsm.policy_gate())?;
+                loop {
+                    match dispatcher.dispatch_next(
+                        fsm.policy_gate_mut(),
+                        &mut *input,
+                        self.clock.as_ref(),
+                    ) {
+                        Ok(BatchStepOutcome::Dispatched { .. }) => continue,
+                        Ok(BatchStepOutcome::Completed) => break,
+                        Err(err) => {
+                            let reason = err.abort_reason().unwrap_or(AbortReason::HwndMismatch);
+                            apply_containment_revert(&mut fsm, reason);
+                            tracing::warn!(
+                                session_id = %self.session_id,
+                                bulaba_containment_aborts_total = 1u64,
+                                abort_reason = reason.as_str(),
+                                error = %err,
+                                "batch text dispatch aborted fail-closed"
+                            );
+                            return Err(err.into());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(snapshot_from_fsm(
+            &self.session_id,
+            &fsm,
+            self.os_input_permission_ready(),
+        ))
+    }
+}
+
+fn abort_reason_from_domain_error(err: &DomainError) -> AbortReason {
+    match err {
+        DomainError::ContainmentAbort(reason)
+        | DomainError::ContainmentAbortWithFlushError { reason, .. } => *reason,
+        DomainError::TokenVerification(_) => AbortReason::InvalidToken,
+        DomainError::SchemaValidation(_) => AbortReason::SchemaFail,
+        _ => AbortReason::HwndMismatch,
+    }
+}
+
+fn apply_containment_revert(fsm: &mut SessionFsm, reason: AbortReason) {
+    let event = match reason {
+        AbortReason::PanicHotkey => FsmEvent::PanicAbort,
+        AbortReason::HwndMismatch => FsmEvent::HwndMismatch,
+        AbortReason::InvalidToken => FsmEvent::InvalidToken,
+        AbortReason::SchemaFail => FsmEvent::InferenceFailedSchema,
+    };
+    let _ = fsm.apply(event, None);
+    if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
+        let _ = fsm.apply(
+            FsmEvent::ContainmentCompleted {
+                revert_to_idle: false,
+            },
+            None,
+        );
     }
 }
 
@@ -222,7 +497,9 @@ pub fn init_structured_logging() {
 }
 
 #[tauri::command]
-fn get_session_state(state: tauri::State<'_, Arc<AppState>>) -> Result<SessionStateSnapshot, String> {
+fn get_session_state(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<SessionStateSnapshot, String> {
     state.snapshot().map_err(|e| e.to_string())
 }
 
@@ -419,10 +696,7 @@ fn issue_capability_token(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<IssuedCapabilityToken, String> {
     if !state.os_input_permission_ready() {
-        return Err(
-            "Presenting.Auto OS input permissions/preflight are disabled until Phase 5"
-                .to_string(),
-        );
+        return Err("Presenting.Auto OS input permissions/preflight check failed".to_string());
     }
     let now_ms = state.clock.now_ms();
     let token = state
@@ -449,36 +723,40 @@ fn enable_auto_mode(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
-    if target_hwnd_allowlist.is_empty() {
-        return Err("target_hwnd_allowlist must not be empty".to_string());
+    let res = state.enable_auto_mode_with_token(capability_token, target_hwnd_allowlist);
+    if let Ok(snap) = state.snapshot() {
+        let _ = app.emit(
+            EVENT_FSM_STATE_CHANGED,
+            FsmStateChangedEvent { snapshot: snap },
+        );
     }
+    res.map_err(|e| e.to_string())
+}
 
-    let now_ms = state.clock.now_ms();
-    let snapshot = {
-        let mut fsm = state
-            .fsm
-            .lock()
-            .map_err(|_| "SessionFsm lock poisoned".to_string())?;
-        fsm.apply(
-            FsmEvent::RequestAutoMode {
-                ui_toggle: true,
-                os_permission_ok: state.os_input_permission_ready(),
-                raw_token: capability_token,
-                now_ms,
-            },
-            Some(state.token_authority.as_ref()),
-        )
-        .map_err(|e| e.to_string())?;
-        snapshot_from_fsm(&state.session_id, &fsm, state.os_input_permission_ready())
-    };
+#[tauri::command]
+fn list_target_windows() -> Vec<TargetWindowInfo> {
+    list_windows_win32()
+}
 
-    let _ = app.emit(
-        EVENT_FSM_STATE_CHANGED,
-        FsmStateChangedEvent {
-            snapshot: snapshot.clone(),
-        },
-    );
-    Ok(snapshot)
+#[tauri::command]
+fn get_foreground_hwnd() -> u64 {
+    get_foreground_hwnd_raw()
+}
+
+#[tauri::command]
+fn execute_auto_action(
+    action: ProposedAction,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<SessionStateSnapshot, String> {
+    let res = state.execute_auto_action(&action);
+    if let Ok(snap) = state.snapshot() {
+        let _ = app.emit(
+            EVENT_FSM_STATE_CHANGED,
+            FsmStateChangedEvent { snapshot: snap },
+        );
+    }
+    res.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -563,9 +841,29 @@ pub fn run() {
         }
     };
 
+    let panic_state = Arc::clone(&app_state);
     let result = tauri::Builder::default()
         .manage(app_state)
-        .setup(|app| {
+        .setup(move |app| {
+            let app_handle = app.handle().clone();
+            if let Ok(listener) = PanicHotkeyListener::start(
+                panic_state.input_abort_signal.clone(),
+                move || {
+                    if let Ok(res) = panic_state.execute_panic_abort() {
+                        let _ = app_handle.emit(
+                            EVENT_FSM_STATE_CHANGED,
+                            FsmStateChangedEvent {
+                                snapshot: res.snapshot,
+                            },
+                        );
+                    }
+                },
+            ) {
+                app.manage(listener);
+            } else {
+                tracing::warn!("global Ctrl+Shift+Escape panic listener unavailable");
+            }
+
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("overlay") {
                 if let Ok(hwnd) = window.hwnd() {
@@ -603,6 +901,9 @@ pub fn run() {
             panic_abort,
             issue_capability_token,
             enable_auto_mode,
+            list_target_windows,
+            get_foreground_hwnd,
+            execute_auto_action,
             update_overlay_interactive_rects,
         ])
         .run(tauri::generate_context!());
@@ -758,5 +1059,206 @@ mod tests {
         }
 
         server_task.abort();
+    }
+
+    struct TestInputBackend {
+        fg_hwnd: std::sync::atomic::AtomicU64,
+        switch_fg_after_chars: Option<(usize, u64)>,
+        typed: Mutex<Vec<(u64, char)>>,
+        clicks: Mutex<Vec<adapters_windows::input::PixelPoint>>,
+    }
+
+    impl TestInputBackend {
+        fn new(fg: u64, switch_fg_after_chars: Option<(usize, u64)>) -> Self {
+            Self {
+                fg_hwnd: std::sync::atomic::AtomicU64::new(fg),
+                switch_fg_after_chars,
+                typed: Mutex::new(Vec::new()),
+                clicks: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl adapters_windows::input::InputBackend for TestInputBackend {
+        fn foreground_hwnd(&self) -> Result<u64, DomainError> {
+            Ok(self.fg_hwnd.load(Ordering::SeqCst))
+        }
+
+        fn window_snapshot(
+            &self,
+            hwnd: u64,
+        ) -> Result<adapters_windows::input::BackendWindowSnapshot, DomainError> {
+            Ok(adapters_windows::input::BackendWindowSnapshot {
+                hwnd,
+                is_visible: true,
+                is_minimized: false,
+                mapping: adapters_windows::input::CoordinateMappingContext {
+                    monitor_dpi: 96,
+                    window_rect: adapters_windows::input::PixelRect {
+                        left: 0,
+                        top: 0,
+                        right: 1280,
+                        bottom: 720,
+                    },
+                    uia_rect: None,
+                },
+            })
+        }
+
+        fn hit_test_root_hwnd(
+            &self,
+            _point: adapters_windows::input::PixelPoint,
+        ) -> Result<u64, DomainError> {
+            Ok(self.fg_hwnd.load(Ordering::SeqCst))
+        }
+
+        fn send_unicode_char(&self, ch: char) -> Result<(), DomainError> {
+            let fg = self.fg_hwnd.load(Ordering::SeqCst);
+            let mut guard = self.typed.lock().expect("typed");
+            guard.push((fg, ch));
+            if let Some((threshold, next_hwnd)) = self.switch_fg_after_chars {
+                if guard.len() == threshold {
+                    self.fg_hwnd.store(next_hwnd, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        }
+
+        fn send_mouse_click(
+            &self,
+            point: adapters_windows::input::PixelPoint,
+        ) -> Result<(), DomainError> {
+            self.clicks.lock().expect("clicks").push(point);
+            Ok(())
+        }
+
+        fn release_modifiers(&self) -> Result<(), DomainError> {
+            Ok(())
+        }
+    }
+
+    fn ready_auto_state(backend: Arc<TestInputBackend>) -> Arc<AppState> {
+        let router = AiRouter::new(
+            AiRouterConfig::default(),
+            Arc::new(InMemoryCredentialProvider::new()),
+        )
+        .expect("router");
+        let auth = Arc::new(HmacCapabilityAuthority::from_test_key([0x77; 32]));
+        let signal = InterruptibleAbortSignal::new();
+        let adapter = WindowsInputAdapter::with_backend(backend, signal.clone(), (0, 0));
+        let state = Arc::new(
+            AppState::with_components_and_input(
+                "auto-sess",
+                router,
+                auth,
+                signal,
+                adapter,
+                Some(true),
+            )
+            .expect("state"),
+        );
+
+        let suggestion = AssistantSuggestion {
+            suggestion_id: "sug-auto-1".to_string(),
+            mode: PresentationMode::AutoAction,
+            talking_points: vec!["Proceed".to_string()],
+            proposed_action: Some(ProposedAction {
+                action_type: ActionType::Click,
+                target_hint: "Send".to_string(),
+                normalized_coords: Some(core_domain::ports::NormalizedCoords { x: 0.5, y: 0.5 }),
+                text_payload: None,
+            }),
+            confidence: 0.95,
+            trace_id: "trace-1".to_string(),
+        };
+
+        {
+            let mut fsm = state.fsm.lock().expect("fsm");
+            fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
+                .expect("consent");
+            fsm.apply(FsmEvent::TriggerCapture, None).expect("capture");
+            fsm.apply(FsmEvent::CaptureCompleted, None).expect("infer");
+            fsm.apply(FsmEvent::InferenceCompleted { suggestion }, None)
+                .expect("present manual");
+        }
+        state
+    }
+
+    #[test]
+    fn enable_auto_mode_cross_checks_allowlist_and_executes_click_and_type_text() {
+        let backend = Arc::new(TestInputBackend::new(5050, None));
+        let state = ready_auto_state(backend.clone());
+
+        let now_ms = state.clock.now_ms();
+        let bad_tok = state
+            .token_authority
+            .mint_token(&state.session_id, now_ms, 60_000, vec![5050])
+            .expect("mint");
+        // Mismatched allowlist (9999 not in [5050]) must fail closed and revert to Presenting.Manual.
+        let err = state.enable_auto_mode_with_token(bad_tok, vec![9999]);
+        assert!(err.is_err());
+        assert_eq!(state.snapshot().expect("snap").state, "Presenting.Manual");
+
+        // Valid allowlist enters Presenting.Auto and executes Click + TypeText via policy_gate_mut().
+        let good_tok = state
+            .token_authority
+            .mint_token(&state.session_id, now_ms, 60_000, vec![5050])
+            .expect("mint");
+        let snap = state
+            .enable_auto_mode_with_token(good_tok, vec![5050])
+            .expect("enable auto");
+        assert_eq!(snap.state, "Presenting.Auto");
+
+        let click_action = ProposedAction {
+            action_type: ActionType::Click,
+            target_hint: "Input".to_string(),
+            normalized_coords: Some(core_domain::ports::NormalizedCoords { x: 0.5, y: 0.5 }),
+            text_payload: None,
+        };
+        let snap_after_click = state.execute_auto_action(&click_action).expect("click");
+        assert_eq!(snap_after_click.state, "Presenting.Auto");
+        assert_eq!(backend.clicks.lock().expect("clicks").len(), 1);
+
+        let text_action = ProposedAction {
+            action_type: ActionType::TypeText,
+            target_hint: "Input".to_string(),
+            normalized_coords: None,
+            text_payload: Some("Hello Target A! Chunked safely.".to_string()),
+        };
+        let snap_after_text = state.execute_auto_action(&text_action).expect("type text");
+        assert_eq!(snap_after_text.state, "Presenting.Auto");
+        assert_eq!(backend.typed.lock().expect("typed").len(), 31);
+
+        // Panic abort triggers input abort signal and reverts to Presenting.Manual.
+        let panic_res = state.execute_panic_abort().expect("panic");
+        assert_eq!(panic_res.snapshot.state, "Presenting.Manual");
+        assert!(state.input_abort_signal.is_aborted());
+    }
+
+    #[test]
+    fn mid_stream_hwnd_switch_in_target_a_reverts_to_manual_with_zero_leaked_chars() {
+        let backend = Arc::new(TestInputBackend::new(7001, Some((15, 8888))));
+        let state = ready_auto_state(backend.clone());
+        let now_ms = state.clock.now_ms();
+        let tok = state
+            .token_authority
+            .mint_token(&state.session_id, now_ms, 60_000, vec![7001])
+            .expect("mint");
+        state
+            .enable_auto_mode_with_token(tok, vec![7001])
+            .expect("enable auto");
+
+        let text_action = ProposedAction {
+            action_type: ActionType::TypeText,
+            target_hint: "Editor".to_string(),
+            normalized_coords: None,
+            text_payload: Some("123456789012345ABCDEFGHIJKLMNO".to_string()),
+        };
+        let err = state.execute_auto_action(&text_action);
+        assert!(err.is_err());
+        assert_eq!(state.snapshot().expect("snap").state, "Presenting.Manual");
+        let typed = backend.typed.lock().expect("typed");
+        assert_eq!(typed.len(), 15);
+        assert!(typed.iter().all(|(hwnd, _)| *hwnd == 7001));
     }
 }

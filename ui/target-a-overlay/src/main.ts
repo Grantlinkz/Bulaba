@@ -41,6 +41,12 @@ function bootstrap(): void {
         case "trigger-capture":
           await controller.triggerCapture();
           break;
+        case "refresh-windows":
+          await controller.refreshTargetWindows();
+          break;
+        case "toggle-auto":
+          await controller.enableAutoMode();
+          break;
         case "panic-abort":
           await controller.panicAbort();
           break;
@@ -55,9 +61,21 @@ function bootstrap(): void {
     });
   });
 
+  root.addEventListener("change", (ev) => {
+    const target = ev.target as HTMLSelectElement | null;
+    if (target?.getAttribute("data-action") === "select-target-hwnd") {
+      const parsed = Number.parseInt(target.value, 10);
+      controller.selectTargetHwnd(Number.isFinite(parsed) && parsed > 0 ? parsed : null);
+      redraw();
+    }
+  });
+
   void controller
     .refreshState()
-    .then(() => {
+    .then(async (snap) => {
+      if (snap.os_input_permission_ready) {
+        await controller.refreshTargetWindows();
+      }
       redraw();
     })
     .catch(() => {

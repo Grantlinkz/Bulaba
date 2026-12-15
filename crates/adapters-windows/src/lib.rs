@@ -5,6 +5,7 @@
 
 pub mod capture;
 pub mod credentials;
+pub mod input;
 pub mod overlay;
 
 pub use credentials::WindowsCredentialProvider;
