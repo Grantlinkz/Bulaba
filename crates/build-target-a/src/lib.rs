@@ -1261,4 +1261,132 @@ mod tests {
         assert_eq!(typed.len(), 15);
         assert!(typed.iter().all(|(hwnd, _)| *hwnd == 7001));
     }
+
+    #[test]
+    fn multithreaded_panic_abort_mid_jitter_dispatch_completes_under_50ms_with_zero_leaked_chars()
+    {
+        for iter in 0..3 {
+            let backend = Arc::new(TestInputBackend::new(8080 + iter, None));
+            let router = AiRouter::new(
+                AiRouterConfig::default(),
+                Arc::new(InMemoryCredentialProvider::new()),
+            )
+            .expect("router");
+            let auth = Arc::new(HmacCapabilityAuthority::from_test_key([0x88; 32]));
+            let signal = InterruptibleAbortSignal::new();
+            let adapter = WindowsInputAdapter::with_backend(backend.clone(), signal.clone(), (25, 65));
+            let state = Arc::new(
+                AppState::with_components_and_input(
+                    format!("auto-panic-sess-{iter}"),
+                    router,
+                    auth,
+                    signal,
+                    adapter,
+                    Some(true),
+                )
+                .expect("state"),
+            );
+
+            // Seed ephemeral media buffers to verify purge on panic abort.
+            {
+                let mut media = state.media.lock().expect("media lock");
+                let _ = media.video_ring.push(VideoFrame {
+                    sequence_id: 1,
+                    timestamp_ms: 100,
+                    width: 4,
+                    height: 4,
+                    data: vec![7; 64],
+                });
+                let _ = media.audio_fifo.push_samples(100, &[300i16; 320]);
+            }
+
+            let suggestion = AssistantSuggestion {
+                suggestion_id: format!("sug-panic-{iter}"),
+                mode: PresentationMode::AutoAction,
+                talking_points: vec!["Type long response".to_string()],
+                proposed_action: Some(ProposedAction {
+                    action_type: ActionType::TypeText,
+                    target_hint: "Editor".to_string(),
+                    normalized_coords: None,
+                    text_payload: Some("A".repeat(120)),
+                }),
+                confidence: 0.96,
+                trace_id: format!("trace-panic-{iter}"),
+            };
+
+            {
+                let mut fsm = state.fsm.lock().expect("fsm");
+                fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
+                    .expect("consent");
+                fsm.apply(FsmEvent::TriggerCapture, None).expect("capture");
+                fsm.apply(FsmEvent::CaptureCompleted, None).expect("infer");
+                fsm.apply(FsmEvent::InferenceCompleted { suggestion }, None)
+                    .expect("present manual");
+            }
+
+            let now_ms = state.clock.now_ms();
+            let tok = state
+                .token_authority
+                .mint_token(&state.session_id, now_ms, 60_000, vec![8080 + iter])
+                .expect("mint");
+            state
+                .enable_auto_mode_with_token(tok, vec![8080 + iter])
+                .expect("enable auto");
+
+            let text_action = ProposedAction {
+                action_type: ActionType::TypeText,
+                target_hint: "Editor".to_string(),
+                normalized_coords: None,
+                text_payload: Some("A".repeat(120)),
+            };
+
+            let state_bg = Arc::clone(&state);
+            let handle = std::thread::spawn(move || state_bg.execute_auto_action(&text_action));
+
+            // Wait until background dispatch has started typing under 25-65 ms jitter.
+            let wait_start = std::time::Instant::now();
+            while backend.typed.lock().expect("typed").is_empty()
+                && wait_start.elapsed() < std::time::Duration::from_millis(500)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(
+                !backend.typed.lock().expect("typed").is_empty(),
+                "background dispatch did not start typing in time"
+            );
+
+            // Invoke panic_abort mid-dispatch and measure end-to-end containment latency.
+            let abort_wall_start = std::time::Instant::now();
+            let panic_res = state.execute_panic_abort().expect("panic abort");
+            let abort_wall_ms = abort_wall_start.elapsed().as_millis();
+
+            assert!(
+                panic_res.panic_abort_latency_ms < 50 && abort_wall_ms < 50,
+                "panic abort exceeded 50 ms budget (reported={} ms, wall={} ms)",
+                panic_res.panic_abort_latency_ms,
+                abort_wall_ms
+            );
+            assert!(panic_res.buffers_purged);
+            assert!(state.input_abort_signal.is_aborted());
+            assert_eq!(panic_res.snapshot.state, "Presenting.Manual");
+
+            let chars_at_abort = backend.typed.lock().expect("typed").len();
+            let bg_res = handle.join().expect("join background dispatch");
+            assert!(bg_res.is_err(), "aborted dispatch must return Err");
+
+            let chars_after_join = backend.typed.lock().expect("typed").len();
+            assert_eq!(
+                chars_after_join, chars_at_abort,
+                "zero post-abort characters may leak after execute_panic_abort()"
+            );
+            assert!(
+                chars_after_join < 120,
+                "batch should have aborted before completing all 120 chars"
+            );
+
+            let media = state.media.lock().expect("media lock");
+            assert!(media.video_ring.is_empty());
+            assert!(media.audio_fifo.is_empty());
+        }
+    }
 }

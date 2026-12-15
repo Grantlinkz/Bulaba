@@ -573,4 +573,45 @@ mod tests {
             f11_telemetry
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Phase 6 hardware-UI harness: requires live Windows desktop with Chrome (standard + F11 fullscreen) and BULABA_CHROME_TELEMETRY_* env vars"]
+    fn phase6_chrome_focus_and_click_through_audit() {
+        let hwnd = win32::create_overlay_host_window(40, 40, 420, 260)
+            .expect("create WS_EX_NOACTIVATE overlay window");
+        let interactive_ctrl = InteractiveRect {
+            x: 56,
+            y: 56,
+            width: 160,
+            height: 44,
+        };
+        win32::set_overlay_interactive_rects(vec![interactive_ctrl]);
+
+        // Exercise both interactive-control hover and transparent click-through regions.
+        for _ in 0..12 {
+            let _ = win32::poll_cursor_and_sync_click_through(hwnd)
+                .expect("poll GetCursorPos / WM_NCHITTEST and sync WS_EX_TRANSPARENT");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        win32::destroy_overlay_host_window(hwnd).expect("destroy overlay window");
+
+        let std_json = std::env::var("BULABA_CHROME_TELEMETRY_STANDARD")
+            .expect("BULABA_CHROME_TELEMETRY_STANDARD must be set for Phase 6 Chrome audit");
+        let f11_json = std::env::var("BULABA_CHROME_TELEMETRY_F11")
+            .expect("BULABA_CHROME_TELEMETRY_F11 must be set for Phase 6 Chrome audit");
+
+        let standard: BrowserFocusTelemetry =
+            serde_json::from_str(&std_json).expect("valid standard Chrome telemetry JSON");
+        let f11: BrowserFocusTelemetry =
+            serde_json::from_str(&f11_json).expect("valid F11 Chrome telemetry JSON");
+
+        assert_eq!(standard.document_hidden_events, 0);
+        assert_eq!(standard.visibilitychange_events, 0);
+        assert_eq!(standard.window_onblur_events, 0);
+        assert_eq!(f11.document_hidden_events, 0);
+        assert_eq!(f11.visibilitychange_events, 0);
+        assert_eq!(f11.window_onblur_events, 0);
+    }
 }
