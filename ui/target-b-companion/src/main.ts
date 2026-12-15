@@ -7,11 +7,21 @@ function bootstrap(): void {
     return;
   }
 
-  const controller = new CompanionAppController(new TargetBIpcClient());
+  const ipc = new TargetBIpcClient();
+  const controller = new CompanionAppController(ipc);
 
   const redraw = (): void => {
     root.innerHTML = controller.render();
   };
+
+  void ipc
+    .onSuggestionReady((suggestion) => {
+      controller.onSuggestionReady(suggestion);
+      redraw();
+    })
+    .catch(() => {
+      controller.logger.log("warn", "suggestion_listener_registration_failed");
+    });
 
   root.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;

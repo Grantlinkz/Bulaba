@@ -1,5 +1,6 @@
 import type {
   AiMode,
+  AssistantSuggestion,
   HardwareTapReport,
   PanicAbortResult,
   SessionStateSnapshot,
@@ -7,10 +8,12 @@ import type {
 
 export interface IpcTransport {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  listen?<T>(event: string, handler: (payload: T) => void): Promise<() => void>;
 }
 
 interface TauriInternals {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  transformCallback?: <T>(callback: (response: T) => void, once?: boolean) => number;
 }
 
 export function createTauriTransport(): IpcTransport {
@@ -22,6 +25,25 @@ export function createTauriTransport(): IpcTransport {
         throw new Error(`Tauri IPC unavailable for command: ${cmd}`);
       }
       return fn<T>(cmd, args);
+    },
+    async listen<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
+      const win = globalThis as unknown as { __TAURI_INTERNALS__?: TauriInternals };
+      const invoke = win.__TAURI_INTERNALS__?.invoke;
+      const transformCallback = win.__TAURI_INTERNALS__?.transformCallback;
+      if (!invoke || !transformCallback) {
+        return () => {};
+      }
+      const callbackId = transformCallback<{ payload: T }>((ev) => {
+        handler(ev.payload);
+      });
+      const eventId = await invoke<number>("plugin:event|listen", {
+        event,
+        target: { kind: "Any" },
+        handler: callbackId,
+      });
+      return () => {
+        void invoke("plugin:event|unlisten", { event, eventId }).catch(() => {});
+      };
     },
   };
 }
@@ -63,5 +85,12 @@ export class TargetBIpcClient {
 
   panicAbort(): Promise<PanicAbortResult> {
     return this.transport.invoke<PanicAbortResult>("panic_abort");
+  }
+
+  onSuggestionReady(handler: (suggestion: AssistantSuggestion) => void): Promise<() => void> {
+    if (!this.transport.listen) {
+      return Promise.resolve(() => {});
+    }
+    return this.transport.listen<AssistantSuggestion>("ai://suggestion-ready", handler);
   }
 }

@@ -46,7 +46,7 @@ Define color tokens as CSS custom properties in shared/target stylesheets rather
   - `renderTalkingPointCards` & `renderCodeBlock` — structured suggestion cards and `.bulaba-code-block` snippets with mandatory `escapeHtml` sanitization against prompt-injection payloads.
 - **Target A (`ui/target-a-overlay`)**:
   - Every interactive element/panel MUST set `data-interactive="true"` so `OverlayAppController.syncInteractiveRects` reports its screen-space bounding boxes to the Win32 `WM_NCHITTEST` / `GetCursorPos` hit-test loop.
-  - Defaults to `Presenting.Manual`; `Presenting.Auto` toggle is strictly gated behind UI toggle + OS input permission + valid signed capability token, and always paired with a `Panic Abort` (`Ctrl+Shift+Escape`) button.
+  - Defaults to `Presenting.Manual`; `Presenting.Auto` toggle is strictly gated behind UI toggle + OS input permission + valid signed capability token, and always paired with an implemented `Panic Abort` button (global `Ctrl+Shift+Escape` shortcut pending).
 - **Target B (`ui/target-b-companion`)**:
   - Reuses `ui/shared/` talking-point cards, code blocks, consent gate, and Local/Cloud switcher in a fullscreen companion layout; **never** renders `Presenting.Auto` toggles, target `HWND` pickers, or OS input controls.
 

@@ -12,11 +12,9 @@ function bootstrap(): void {
   const redraw = (): void => {
     root.innerHTML = controller.render();
     const interactive = root.querySelectorAll("[data-interactive='true']");
-    void controller
-      .syncInteractiveRects(interactive, window.screenX, window.screenY)
-      .catch(() => {
-        controller.logger.log("warn", "interactive_rect_sync_failed");
-      });
+    void controller.syncInteractiveRects(Array.from(interactive)).catch(() => {
+      controller.logger.log("warn", "interactive_rect_sync_failed");
+    });
   };
 
   root.addEventListener("click", (ev) => {
