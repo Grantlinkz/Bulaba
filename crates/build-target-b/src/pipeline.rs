@@ -2,6 +2,7 @@
 //! 4-frame drop-oldest video ring, 10s 16 kHz audio FIFO, deterministic VAD trigger,
 //! `±250 ms` A/V aligner, EDID/HDCP status tracking, and async AI inference bridge.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -83,11 +84,18 @@ pub struct AvSyncStatusEvent {
     pub audio_overflows: u64,
 }
 
+/// A completed speech utterance emitted by VAD with its end-of-speech timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedUtterance {
+    pub timestamp_ms: u64,
+    pub pcm_samples: Vec<i16>,
+}
+
 /// Result of ingesting one capture tick into [`MediaPipelineState`].
 #[derive(Debug)]
 pub struct MediaIngestOutcome {
     pub sync_event: AvSyncStatusEvent,
-    pub completed_utterances: Vec<Vec<i16>>,
+    pub completed_utterances: Vec<CompletedUtterance>,
 }
 
 /// Ingests an optional video frame and PCM audio samples into the ephemeral buffers,
@@ -122,8 +130,14 @@ pub fn ingest_media_step(
             VadEvent::ResetByGap { .. } => {
                 gap_marker_detected = true;
             }
-            VadEvent::SpeechEnded { pcm_samples, .. } => {
-                completed_utterances.push(pcm_samples);
+            VadEvent::SpeechEnded {
+                timestamp_ms,
+                pcm_samples,
+            } => {
+                completed_utterances.push(CompletedUtterance {
+                    timestamp_ms,
+                    pcm_samples,
+                });
             }
             VadEvent::SpeechStarted { .. } | VadEvent::None => {}
         }
@@ -173,13 +187,24 @@ pub fn ingest_hardware_tap_step<U: UvcFrameBackend, A: UacAudioBackend>(
     media: &mut MediaPipelineState,
     now_ms: u64,
 ) -> (MediaIngestOutcome, HardwareTapReport) {
-    let frame = screen.capture_frame(now_ms).ok();
-    let pcm = audio.read_pcm_samples(now_ms).unwrap_or_default();
+    let (frame, screen_poll_err) = match screen.capture_frame(now_ms) {
+        Ok(frame) => (Some(frame), false),
+        Err(_) => (None, true),
+    };
+    let (pcm, audio_read_ok) = match audio.read_pcm_samples(now_ms) {
+        Ok(samples) => (samples, true),
+        Err(_) => (Vec::new(), false),
+    };
 
     let outcome = ingest_media_step(media, frame, &pcm, now_ms);
     let uvc_present = screen.device_present();
-    let uac_present = audio.device_present();
-    let status = compute_tap_status(screen.status(), uac_present);
+    let uac_present = audio_read_ok && audio.device_present();
+    let video_status = if screen_poll_err {
+        HardwareTapStatus::Degraded
+    } else {
+        screen.status()
+    };
+    let status = compute_tap_status(video_status, uac_present);
 
     let report = HardwareTapReport {
         status,
@@ -225,18 +250,17 @@ pub async fn run_vad_inference_cycle(
     media_lock: &Mutex<MediaPipelineState>,
     ai_router: &Arc<RwLock<AiRouter>>,
     clock: &StdMonotonicClock,
+    turn_counter: &AtomicU64,
     session_id: &str,
     trace_id: &str,
-    pcm_samples: &[i16],
+    utterance: &CompletedUtterance,
 ) -> Result<VadInferenceOutcome, DomainError> {
-    if pcm_samples.is_empty() {
+    if utterance.pcm_samples.is_empty() {
         return Ok(VadInferenceOutcome::Skipped("empty_pcm"));
     }
 
-    let start_ms = clock.now_ms();
-
     // Phase 1: Synchronous FSM gate + transition (lock released before any `.await`).
-    let (ai_mode, has_video) = {
+    let (ai_mode, turn_id) = {
         let mut fsm = fsm_lock
             .lock()
             .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
@@ -255,16 +279,12 @@ pub async fn run_vad_inference_cycle(
         fsm.apply(FsmEvent::TriggerCapture, None)?;
         fsm.apply(FsmEvent::CaptureCompleted, None)?;
 
-        let has_video = media_lock
-            .lock()
-            .map(|m| !m.video_ring.is_empty())
-            .unwrap_or(false);
-
-        (fsm.ai_mode(), has_video)
+        let turn_id = turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        (fsm.ai_mode(), turn_id)
     };
 
     // Phase 2: Async STT + LLM inference (zero FSM lock held).
-    let pcm_bytes = pcm_i16_to_le_bytes(pcm_samples);
+    let pcm_bytes = pcm_i16_to_le_bytes(&utterance.pcm_samples);
     let idempotency_key = format!("{session_id}:{trace_id}");
 
     let inference_res: Result<AssistantSuggestion, DomainError> = {
@@ -275,8 +295,10 @@ pub async fn run_vad_inference_cycle(
         {
             Ok(stt) => {
                 let prompt_router = PromptRouter::new(Persona::DecisionSupport, 4);
+                let ocr_context: Option<String> = None;
+                let has_screen_context = ocr_context.is_some();
                 let route = prompt_router
-                    .build_route(has_video, true, ai_mode)
+                    .build_route(has_screen_context, true, ai_mode)
                     .unwrap_or(core_domain::router::PromptRouteConfig {
                         modality: Modality::AudioOnly,
                         persona: Persona::DecisionSupport,
@@ -288,7 +310,7 @@ pub async fn run_vad_inference_cycle(
                     trace_id: trace_id.to_string(),
                     route,
                     transcript_segment: Some(stt.text),
-                    ocr_context: None,
+                    ocr_context,
                 };
                 router.infer_async(&req).await
             }
@@ -301,6 +323,16 @@ pub async fn run_vad_inference_cycle(
         .lock()
         .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
 
+    if turn_counter.load(Ordering::SeqCst) != turn_id {
+        tracing::info!(
+            session_id = %session_id,
+            trace_id = %trace_id,
+            turn_id = turn_id,
+            "discarding superseded VAD inference result"
+        );
+        return Ok(VadInferenceOutcome::Skipped("superseded_turn"));
+    }
+
     match inference_res {
         Ok(suggestion) => {
             let state = fsm.apply(
@@ -309,7 +341,7 @@ pub async fn run_vad_inference_cycle(
                 },
                 None,
             )?;
-            let latency_ms = clock.now_ms().saturating_sub(start_ms);
+            let latency_ms = clock.now_ms().saturating_sub(utterance.timestamp_ms);
             tracing::info!(
                 session_id = %session_id,
                 trace_id = %trace_id,

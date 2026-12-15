@@ -8,8 +8,13 @@ pub mod pipeline;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use adapters_hardware_tap::{HardwareCredentialProvider, HardwareTapReport};
+use adapters_hardware_tap::uvc_uac::os_backend::PlatformUvcUacBackend;
+use adapters_hardware_tap::{
+    HardwareCredentialProvider, HardwareTapAudioAdapter, HardwareTapReport,
+    HardwareTapScreenAdapter,
+};
 use ai_router::{AiRouter, AiRouterConfig};
 use core_domain::clock::MonotonicClock;
 use core_domain::fsm::{FsmEvent, FsmState, SessionFsm};
@@ -17,10 +22,13 @@ use core_domain::ports::{AiMode, AssistantSuggestion, InferenceRequest};
 use core_domain::router::{Modality, Persona, PromptRouter};
 use core_domain::DomainError;
 use serde::{Deserialize, Serialize};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::RwLock;
 
-use crate::pipeline::{MediaPipelineState, StdMonotonicClock};
+use crate::pipeline::{
+    ingest_hardware_tap_step, run_vad_inference_cycle, MediaPipelineState, StdMonotonicClock,
+    VadInferenceOutcome,
+};
 
 /// Tauri event names (Backend -> UI).
 pub const EVENT_FSM_STATE_CHANGED: &str = "fsm://state-changed";
@@ -51,6 +59,8 @@ pub struct PanicAbortResult {
     pub snapshot: SessionStateSnapshot,
     pub panic_abort_latency_ms: u64,
     pub buffers_purged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
 }
 
 /// Shared backend state managed by Tauri v2 for Build Target B.
@@ -60,7 +70,9 @@ pub struct AppState {
     pub media: Mutex<MediaPipelineState>,
     pub tap_report: Mutex<HardwareTapReport>,
     pub ai_router: Arc<RwLock<AiRouter>>,
+    pub ai_mode_lock: tokio::sync::Mutex<()>,
     pub clock: Arc<StdMonotonicClock>,
+    pub inference_turn_id: AtomicU64,
     trace_counter: AtomicU64,
 }
 
@@ -84,8 +96,10 @@ impl AppState {
             media: Mutex::new(MediaPipelineState::default()),
             tap_report: Mutex::new(HardwareTapReport::default()),
             ai_router: Arc::new(RwLock::new(router)),
+            ai_mode_lock: tokio::sync::Mutex::new(()),
             clock: Arc::new(StdMonotonicClock::new()),
             session_id,
+            inference_turn_id: AtomicU64::new(0),
             trace_counter: AtomicU64::new(1),
         })
     }
@@ -132,19 +146,24 @@ impl AppState {
     }
 
     /// Purges all ephemeral media buffers and cancels any in-flight AI request.
-    pub fn purge_ephemeral_media(&self) {
-        if let Ok(mut media) = self.media.lock() {
-            media.purge_ephemeral();
-        }
+    pub fn purge_ephemeral_media(&self) -> Result<(), String> {
+        self.inference_turn_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(router) = self.ai_router.try_read() {
             router.cancel_in_flight();
         }
+        match self.media.lock() {
+            Ok(mut media) => {
+                media.purge_ephemeral();
+                Ok(())
+            }
+            Err(_) => Err("media pipeline mutex poisoned".to_string()),
+        }
     }
 
-    /// Executes `panic_abort` synchronously in `< 50 ms`, purging buffers and reverting to `Presenting.Manual`.
+    /// Executes `panic_abort` synchronously in `< 50 ms`, purging buffers and reverting to `Presenting.Manual` (or `Idle` if already `Idle`).
     pub fn execute_panic_abort(&self) -> Result<PanicAbortResult, DomainError> {
         let start_ms = self.clock.now_ms();
-        self.purge_ephemeral_media();
+        let cleanup_res = self.purge_ephemeral_media();
 
         let snapshot = {
             let mut fsm = self
@@ -152,27 +171,33 @@ impl AppState {
                 .lock()
                 .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
             let _ = fsm.apply(FsmEvent::PanicAbort, None)?;
-            let _ = fsm.apply(
-                FsmEvent::ContainmentCompleted {
-                    revert_to_idle: false,
-                },
-                None,
-            )?;
+            if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
+                let _ = fsm.apply(
+                    FsmEvent::ContainmentCompleted {
+                        revert_to_idle: false,
+                    },
+                    None,
+                )?;
+            }
             snapshot_from_fsm(&self.session_id, &fsm)
         };
 
         let latency_ms = self.clock.now_ms().saturating_sub(start_ms);
+        let buffers_purged = cleanup_res.is_ok();
+        let cleanup_error = cleanup_res.err();
         tracing::warn!(
             session_id = %self.session_id,
             bulaba_panic_abort_latency_ms = latency_ms,
+            buffers_purged = buffers_purged,
             state = %snapshot.state,
-            "Target B panic_abort executed and ephemeral buffers purged"
+            "Target B panic_abort executed"
         );
 
         Ok(PanicAbortResult {
             snapshot,
             panic_abort_latency_ms: latency_ms,
-            buffers_purged: true,
+            buffers_purged,
+            cleanup_error,
         })
     }
 }
@@ -223,7 +248,7 @@ fn grant_capture_consent(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
     if !accepted {
-        state.purge_ephemeral_media();
+        let _ = state.purge_ephemeral_media();
     }
     let snapshot = {
         let mut fsm = state
@@ -250,6 +275,15 @@ async fn set_ai_mode(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
+    let _mode_guard = state.ai_mode_lock.lock().await;
+
+    if mode == AiMode::Cloud {
+        let router = state.ai_router.read().await;
+        if !router.has_cloud_provider() {
+            return Err("cloud provider is not configured".to_string());
+        }
+    }
+
     let snapshot = {
         let mut fsm = state
             .fsm
@@ -288,7 +322,7 @@ async fn trigger_capture(
     let trace_id = state.next_trace_id();
     let start_ms = state.clock.now_ms();
 
-    let (ai_mode, has_video) = {
+    let (ai_mode, turn_id) = {
         let mut fsm = state
             .fsm
             .lock()
@@ -297,17 +331,14 @@ async fn trigger_capture(
             .map_err(|e| e.to_string())?;
         fsm.apply(FsmEvent::CaptureCompleted, None)
             .map_err(|e| e.to_string())?;
-        let has_video = state
-            .media
-            .lock()
-            .map(|m| !m.video_ring.is_empty())
-            .unwrap_or(false);
-        (fsm.ai_mode(), has_video)
+        let turn_id = state.inference_turn_id.fetch_add(1, Ordering::SeqCst) + 1;
+        (fsm.ai_mode(), turn_id)
     };
 
     let prompt_router = PromptRouter::new(Persona::DecisionSupport, 4);
+    let ocr_context: Option<String> = None;
     let route = prompt_router
-        .build_route(has_video, true, ai_mode)
+        .build_route(ocr_context.is_some(), true, ai_mode)
         .unwrap_or(core_domain::router::PromptRouteConfig {
             modality: Modality::AudioOnly,
             persona: Persona::DecisionSupport,
@@ -320,7 +351,7 @@ async fn trigger_capture(
         trace_id: trace_id.clone(),
         route,
         transcript_segment: None,
-        ocr_context: None,
+        ocr_context,
     };
 
     let infer_res: Result<AssistantSuggestion, DomainError> = {
@@ -333,6 +364,17 @@ async fn trigger_capture(
             .fsm
             .lock()
             .map_err(|_| "SessionFsm lock poisoned".to_string())?;
+
+        if state.inference_turn_id.load(Ordering::SeqCst) != turn_id {
+            tracing::info!(
+                session_id = %state.session_id,
+                trace_id = %trace_id,
+                turn_id = turn_id,
+                "ignoring superseded Target B trigger_capture result"
+            );
+            return Ok(snapshot_from_fsm(&state.session_id, &fsm));
+        }
+
         match infer_res {
             Ok(suggestion) => {
                 fsm.apply(
@@ -396,20 +438,95 @@ fn panic_abort(
     Ok(result)
 }
 
+/// Spawns the hardware-tap producer task that polls UVC/UAC while capture consent is granted,
+/// updates `HardwareTapReport`, emits `media://av-sync-status`, and dispatches completed VAD
+/// utterances through `run_vad_inference_cycle`.
+fn spawn_hardware_tap_producer(app_handle: tauri::AppHandle, state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        let mut screen = HardwareTapScreenAdapter::new(PlatformUvcUacBackend);
+        let mut audio = HardwareTapAudioAdapter::new(PlatformUvcUacBackend);
+        let mut ticker = tokio::time::interval(Duration::from_millis(33));
+        let mut was_active = false;
+
+        loop {
+            ticker.tick().await;
+
+            let consent_granted = state
+                .fsm
+                .lock()
+                .map(|fsm| {
+                    fsm.capture_consent_granted()
+                        && !matches!(fsm.state(), FsmState::ContainmentAborting { .. })
+                })
+                .unwrap_or(false);
+
+            if !consent_granted {
+                if was_active {
+                    let _ = state.purge_ephemeral_media();
+                    let _ = state.update_hardware_tap_status(HardwareTapReport::default());
+                    was_active = false;
+                }
+                continue;
+            }
+            was_active = true;
+
+            let now_ms = state.clock.now_ms();
+            let (outcome, report) = {
+                let Ok(mut media) = state.media.lock() else {
+                    continue;
+                };
+                ingest_hardware_tap_step(&mut screen, &mut audio, &mut media, now_ms)
+            };
+
+            let _ = state.update_hardware_tap_status(report);
+            let _ = app_handle.emit(EVENT_MEDIA_AV_SYNC_STATUS, outcome.sync_event);
+
+            for utterance in outcome.completed_utterances {
+                let trace_id = state.next_trace_id();
+                if let Ok(VadInferenceOutcome::SuggestionReady { suggestion, .. }) =
+                    run_vad_inference_cycle(
+                        &state.fsm,
+                        &state.media,
+                        &state.ai_router,
+                        &state.clock,
+                        &state.inference_turn_id,
+                        &state.session_id,
+                        &trace_id,
+                        &utterance,
+                    )
+                    .await
+                {
+                    if let Ok(snap) = state.snapshot() {
+                        let _ = app_handle.emit(
+                            EVENT_FSM_STATE_CHANGED,
+                            FsmStateChangedEvent { snapshot: snap },
+                        );
+                    }
+                    let _ = app_handle.emit(EVENT_AI_SUGGESTION_READY, suggestion);
+                }
+            }
+        }
+    });
+}
+
 /// Boots the Tauri v2 read-only companion host (`build-target-b`).
-pub fn run() {
+pub fn run() -> Result<(), String> {
     init_structured_logging();
 
-    let app_state = match AppState::new("target-b-session") {
-        Ok(state) => Arc::new(state),
-        Err(err) => {
+    let app_state = AppState::new("target-b-session")
+        .map(Arc::new)
+        .map_err(|err| {
             tracing::error!(error = %err, "Failed to initialize build-target-b AppState");
-            return;
-        }
-    };
+            err.to_string()
+        })?;
 
     let builder = tauri::Builder::default()
         .manage(app_state)
+        .setup(|app| {
+            let state = app.state::<Arc<AppState>>().inner().clone();
+            spawn_hardware_tap_producer(app.handle().clone(), state);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_session_state,
             get_hardware_tap_status,
@@ -419,9 +536,10 @@ pub fn run() {
             panic_abort,
         ]);
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
+    builder.run(tauri::generate_context!()).map_err(|err| {
         tracing::error!(error = %err, "build-target-b Tauri runtime exited with error");
-    }
+        err.to_string()
+    })
 }
 
 #[cfg(test)]
@@ -436,10 +554,8 @@ mod tests {
     use axum::extract::Multipart;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use core_domain::buffers::{
-        AUDIO_FIFO_CAPACITY_SAMPLES, VAD_SILENCE_HANGOVER_MS, VAD_SPEECH_RMS_THRESHOLD,
-    };
-    use core_domain::fsm::PresentationSubMode;
+    use core_domain::buffers::{VadConfig, AUDIO_FIFO_CAPACITY_SAMPLES};
+    use core_domain::fsm::PresentingMode;
     use serde_json::json;
     use tokio::net::TcpListener;
 
@@ -537,11 +653,9 @@ mod tests {
 
         let res = state.execute_panic_abort().unwrap();
         assert!(res.buffers_purged);
+        assert!(res.cleanup_error.is_none());
         assert!(res.panic_abort_latency_ms < 50);
-        assert_eq!(
-            res.snapshot.state,
-            FsmState::Presenting(PresentationSubMode::Manual).label()
-        );
+        assert_eq!(res.snapshot.state, FsmState::Idle.label());
 
         let media = state.media.lock().unwrap();
         assert!(media.video_ring.is_empty());
@@ -604,8 +718,10 @@ mod tests {
 
         let mut screen =
             HardwareTapScreenAdapter::new(SyntheticUvcBackend::healthy(1920, 1080, 140));
-        let mut audio =
-            HardwareTapAudioAdapter::new(SyntheticUacBackend::new(vec![VAD_SPEECH_RMS_THRESHOLD + 500; 320]));
+        let voiced_frame: Vec<i16> = (0..320)
+            .map(|i| if (i / 16) % 2 == 0 { 4_000 } else { -4_000 })
+            .collect();
+        let mut audio = HardwareTapAudioAdapter::new(SyntheticUacBackend::new(voiced_frame));
 
         // Simulate 4-frame drop-oldest video ring + speech + silence hangover VAD trigger
         let mut captured_utterances = Vec::new();
@@ -624,9 +740,9 @@ mod tests {
         assert_eq!(state.media.lock().unwrap().video_ring.overflow_count(), 1);
 
         // Feed silence hangover frames to trigger deterministic SpeechEnded
-        let hangover_steps = (VAD_SILENCE_HANGOVER_MS / 20) + 2;
-        for step in 0..hangover_steps {
-            let now_ms = 1_200 + step * 20;
+        let hangover_steps = VadConfig::default().hangover_silence_frames as u64 + 2;
+        for _step in 0..hangover_steps {
+            let now_ms = state.clock.now_ms();
             let mut media = state.media.lock().unwrap();
             let outcome =
                 crate::pipeline::ingest_media_step(&mut media, None, &[0i16; 320], now_ms);
@@ -640,6 +756,7 @@ mod tests {
             &state.media,
             &state.ai_router,
             &state.clock,
+            &state.inference_turn_id,
             &state.session_id,
             &state.next_trace_id(),
             &captured_utterances[0],
@@ -653,10 +770,7 @@ mod tests {
                 state: final_state,
                 latency_ms,
             } => {
-                assert_eq!(
-                    final_state,
-                    FsmState::Presenting(PresentationSubMode::Manual)
-                );
+                assert_eq!(final_state, FsmState::Presenting(PresentingMode::Manual));
                 assert!(suggestion.proposed_action.is_none());
                 assert!(
                     latency_ms < 2_500,
@@ -675,7 +789,22 @@ mod tests {
     #[ignore = "Requires physical HDMI EDID splitter + USB 3.0 UVC/UAC hardware"]
     async fn physical_hardware_tap_end_to_end_latency_benchmark() {
         let state = AppState::new("hw-bench-b").unwrap();
-        let tap = state.hardware_tap_status().unwrap();
-        assert_eq!(tap.status, HardwareTapStatus::NoSignal);
+        let mut screen = HardwareTapScreenAdapter::new(PlatformUvcUacBackend);
+        let mut audio = HardwareTapAudioAdapter::new(PlatformUvcUacBackend);
+
+        let start_ms = state.clock.now_ms();
+        let report = {
+            let mut media = state.media.lock().unwrap();
+            let (_outcome, report) =
+                ingest_hardware_tap_step(&mut screen, &mut audio, &mut media, start_ms);
+            report
+        };
+        assert_eq!(
+            report.status,
+            HardwareTapStatus::Ready,
+            "live HDMI EDID splitter + USB 3.0 UVC/UAC hardware must be attached and ready"
+        );
+        let capture_to_present_ms = state.clock.now_ms().saturating_sub(start_ms);
+        assert!(capture_to_present_ms < 2_500);
     }
 }

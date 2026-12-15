@@ -56,6 +56,8 @@ pub struct PanicAbortResult {
     pub snapshot: SessionStateSnapshot,
     pub panic_abort_latency_ms: u64,
     pub buffers_purged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
 }
 
 /// Result returned by `issue_capability_token`.
@@ -72,6 +74,7 @@ pub struct AppState {
     pub fsm: Mutex<SessionFsm>,
     pub media: Mutex<MediaPipelineState>,
     pub ai_router: Arc<RwLock<AiRouter>>,
+    pub ai_mode_lock: tokio::sync::Mutex<()>,
     pub token_authority: Arc<HmacCapabilityAuthority>,
     pub clock: Arc<StdMonotonicClock>,
     trace_counter: AtomicU64,
@@ -100,6 +103,7 @@ impl AppState {
             fsm: Mutex::new(SessionFsm::new(session_id.clone())),
             media: Mutex::new(MediaPipelineState::default()),
             ai_router: Arc::new(RwLock::new(router)),
+            ai_mode_lock: tokio::sync::Mutex::new(()),
             token_authority,
             clock: Arc::new(StdMonotonicClock::new()),
             session_id,
@@ -131,19 +135,23 @@ impl AppState {
     }
 
     /// Purges all ephemeral media buffers and cancels any in-flight AI request.
-    pub fn purge_ephemeral_media(&self) {
-        if let Ok(mut media) = self.media.lock() {
-            media.purge_ephemeral();
-        }
+    pub fn purge_ephemeral_media(&self) -> Result<(), String> {
         if let Ok(router) = self.ai_router.try_read() {
             router.cancel_in_flight();
+        }
+        match self.media.lock() {
+            Ok(mut media) => {
+                media.purge_ephemeral();
+                Ok(())
+            }
+            Err(_) => Err("media pipeline mutex poisoned".to_string()),
         }
     }
 
     /// Executes `panic_abort` synchronously in `< 50 ms`, purging buffers and reverting to `Presenting.Manual`.
     pub fn execute_panic_abort(&self) -> Result<PanicAbortResult, DomainError> {
         let start_ms = self.clock.now_ms();
-        self.purge_ephemeral_media();
+        let cleanup_res = self.purge_ephemeral_media();
 
         let snapshot = {
             let mut fsm = self
@@ -151,27 +159,33 @@ impl AppState {
                 .lock()
                 .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
             let _ = fsm.apply(FsmEvent::PanicAbort, None)?;
-            let _ = fsm.apply(
-                FsmEvent::ContainmentCompleted {
-                    revert_to_idle: false,
-                },
-                None,
-            )?;
+            if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
+                let _ = fsm.apply(
+                    FsmEvent::ContainmentCompleted {
+                        revert_to_idle: false,
+                    },
+                    None,
+                )?;
+            }
             snapshot_from_fsm(&self.session_id, &fsm, self.os_input_permission_ready())
         };
 
         let latency_ms = self.clock.now_ms().saturating_sub(start_ms);
+        let buffers_purged = cleanup_res.is_ok();
+        let cleanup_error = cleanup_res.err();
         tracing::warn!(
             session_id = %self.session_id,
             bulaba_panic_abort_latency_ms = latency_ms,
+            buffers_purged = buffers_purged,
             state = %snapshot.state,
-            "panic_abort executed and ephemeral buffers purged"
+            "panic_abort executed"
         );
 
         Ok(PanicAbortResult {
             snapshot,
             panic_abort_latency_ms: latency_ms,
-            buffers_purged: true,
+            buffers_purged,
+            cleanup_error,
         })
     }
 }
@@ -246,6 +260,8 @@ async fn set_ai_mode(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
+    let _mode_guard = state.ai_mode_lock.lock().await;
+
     let snapshot = {
         let mut fsm = state
             .fsm

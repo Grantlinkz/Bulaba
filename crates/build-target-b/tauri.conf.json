@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.bulaba.targetb",
   "build": {
-    "frontendDist": "frontend-dist"
+    "frontendDist": "../../ui/dist/target-b-companion"
   },
   "app": {
     "windows": [

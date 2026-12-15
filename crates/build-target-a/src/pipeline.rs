@@ -211,15 +211,11 @@ pub async fn run_vad_inference_cycle(
             FsmState::Idle | FsmState::Presenting(_) => {}
         }
 
+        let _ = media_lock;
         fsm.apply(FsmEvent::TriggerCapture, None)?;
         fsm.apply(FsmEvent::CaptureCompleted, None)?;
 
-        let has_video = media_lock
-            .lock()
-            .map(|m| !m.video_ring.is_empty())
-            .unwrap_or(false);
-
-        (fsm.ai_mode(), has_video)
+        fsm.ai_mode()
     };
 
     // Phase 2: Async STT + LLM inference (zero FSM lock held).
@@ -234,8 +230,10 @@ pub async fn run_vad_inference_cycle(
         {
             Ok(stt) => {
                 let prompt_router = PromptRouter::new(Persona::DecisionSupport, 4);
+                let ocr_context: Option<String> = None;
+                let has_screen_context = ocr_context.is_some();
                 let route = prompt_router
-                    .build_route(has_video, true, ai_mode)
+                    .build_route(has_screen_context, true, ai_mode)
                     .unwrap_or(core_domain::router::PromptRouteConfig {
                         modality: Modality::AudioOnly,
                         persona: Persona::DecisionSupport,
@@ -247,7 +245,7 @@ pub async fn run_vad_inference_cycle(
                     trace_id: trace_id.to_string(),
                     route,
                     transcript_segment: Some(stt.text),
-                    ocr_context: None,
+                    ocr_context,
                 };
                 router.infer_async(&req).await
             }

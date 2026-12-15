@@ -187,8 +187,8 @@ mod tests {
 
         // Tampered token rejected
         let mut tampered = token.clone();
-        tampered.pop();
-        tampered.push('0');
+        let last = tampered.pop().expect("non-empty token");
+        tampered.push(if last == '0' { '1' } else { '0' });
         assert!(matches!(
             authority.verify(&tampered, 2_000),
             Err(DomainError::TokenVerification(_))
