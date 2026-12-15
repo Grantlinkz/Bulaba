@@ -10,6 +10,7 @@ tasks/
 # Node / UI (Tauri frontend)
 node_modules/
 dist/
+.test-dist/
 build/
 .vite/
 .turbo/
