@@ -129,7 +129,9 @@ impl TokenVerifier for HmacCapabilityAuthority {
             DomainError::TokenVerification("invalid capability token payload encoding".to_string())
         })?;
         let sig_bytes = hex::decode(sig_hex).map_err(|_| {
-            DomainError::TokenVerification("invalid capability token signature encoding".to_string())
+            DomainError::TokenVerification(
+                "invalid capability token signature encoding".to_string(),
+            )
         })?;
 
         let mut mac = HmacSha256::new_from_slice(&self.signing_key)
