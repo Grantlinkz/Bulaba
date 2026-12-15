@@ -2,6 +2,7 @@
 //! UTF-8 safe `15–25` char chunking, and `< 50 ms` containment abort triggers.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,13 +30,28 @@ pub struct CapabilityTokenClaims {
     pub nonce: String,
 }
 
+static NEXT_GATE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Validates capability tokens, tracks single-session nonces, and gates `Presenting.Auto`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ExecutionPolicyGate {
+    gate_id: u64,
     active_claims: Option<CapabilityTokenClaims>,
     used_nonces: HashSet<String>,
     panic_flagged: bool,
     auth_generation: u64,
+}
+
+impl Default for ExecutionPolicyGate {
+    fn default() -> Self {
+        Self {
+            gate_id: NEXT_GATE_ID.fetch_add(1, Ordering::Relaxed),
+            active_claims: None,
+            used_nonces: HashSet::new(),
+            panic_flagged: false,
+            auth_generation: 0,
+        }
+    }
 }
 
 impl ExecutionPolicyGate {
@@ -43,6 +59,18 @@ impl ExecutionPolicyGate {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the unique identity of this policy gate instance.
+    #[must_use]
+    pub const fn gate_id(&self) -> u64 {
+        self.gate_id
+    }
+
+    /// Returns whether panic abort is currently active on this gate.
+    #[must_use]
+    pub const fn is_panic_flagged(&self) -> bool {
+        self.panic_flagged
     }
 
     /// Returns the monotonic authorization generation for binding active batches.
@@ -252,6 +280,8 @@ pub enum BatchDispatchError {
         reason: AbortReason,
         flush_error: Option<String>,
     },
+    #[error("batch authorization is stale or belongs to a different policy gate")]
+    StaleBatch,
     #[error("input adapter failure during {operation}: {message}")]
     AdapterFailure {
         operation: &'static str,
@@ -266,6 +296,7 @@ impl BatchDispatchError {
     pub const fn abort_reason(&self) -> Option<AbortReason> {
         match self {
             Self::ContainmentAbort { reason, .. } => Some(*reason),
+            Self::StaleBatch => Some(AbortReason::InvalidToken),
             Self::AdapterFailure { .. } => None,
         }
     }
@@ -276,6 +307,7 @@ impl BatchDispatchError {
         match self {
             Self::ContainmentAbort { flush_error, .. }
             | Self::AdapterFailure { flush_error, .. } => flush_error.as_deref(),
+            Self::StaleBatch => None,
         }
     }
 }
@@ -294,6 +326,7 @@ impl From<BatchDispatchError> for DomainError {
                 reason,
                 flush_error: flush_err,
             },
+            BatchDispatchError::StaleBatch => Self::ContainmentAbort(AbortReason::InvalidToken),
             BatchDispatchError::AdapterFailure {
                 operation,
                 message,
@@ -314,28 +347,29 @@ pub struct StatefulBatchDispatcher {
     pending_chunks: VecDeque<String>,
     dispatched_chars: usize,
     target_hwnd: Option<u64>,
-    bound_generation: Option<u64>,
+    bound_gate_id: u64,
+    bound_generation: u64,
     terminal_abort: Option<BatchDispatchError>,
 }
 
 impl StatefulBatchDispatcher {
-    /// Creates a new dispatcher by splitting `text` into UTF-8 safe `15–25` char chunks.
-    pub fn new(text: &str) -> Result<Self, DomainError> {
+    /// Creates a new dispatcher bound to the gate's identity and current authorization generation.
+    pub fn new_for_gate(text: &str, gate: &ExecutionPolicyGate) -> Result<Self, DomainError> {
         let chunks = chunk_text_utf8(text, CHUNK_MIN_CHARS, CHUNK_MAX_CHARS)?;
         Ok(Self {
             pending_chunks: VecDeque::from(chunks),
             dispatched_chars: 0,
             target_hwnd: None,
-            bound_generation: None,
+            bound_gate_id: gate.gate_id(),
+            bound_generation: gate.auth_generation(),
             terminal_abort: None,
         })
     }
 
-    /// Creates a new dispatcher bound to the gate's current authorization generation.
-    pub fn new_for_gate(text: &str, gate: &ExecutionPolicyGate) -> Result<Self, DomainError> {
-        let mut dispatcher = Self::new(text)?;
-        dispatcher.bound_generation = Some(gate.auth_generation());
-        Ok(dispatcher)
+    /// Returns whether this dispatcher has already recorded a terminal abort.
+    #[must_use]
+    pub const fn has_terminal_abort(&self) -> bool {
+        self.terminal_abort.is_some()
     }
 
     /// Returns the number of remaining chunks in the queue.
@@ -411,13 +445,22 @@ impl StatefulBatchDispatcher {
             return Ok(BatchStepOutcome::Completed);
         }
 
-        let current_gen = gate.auth_generation();
-        if let Some(bound_gen) = self.bound_generation {
-            if bound_gen != current_gen {
-                return Err(self.abort_with_reason(gate, input, AbortReason::InvalidToken));
-            }
-        } else {
-            self.bound_generation = Some(current_gen);
+        if gate.gate_id() != self.bound_gate_id {
+            self.flush();
+            let err = BatchDispatchError::StaleBatch;
+            self.terminal_abort = Some(err.clone());
+            return Err(err);
+        }
+
+        if gate.is_panic_flagged() {
+            return Err(self.abort_with_reason(gate, input, AbortReason::PanicHotkey));
+        }
+
+        if self.bound_generation != gate.auth_generation() {
+            self.flush();
+            let err = BatchDispatchError::StaleBatch;
+            self.terminal_abort = Some(err.clone());
+            return Err(err);
         }
 
         let hwnd = match input.foreground_hwnd() {

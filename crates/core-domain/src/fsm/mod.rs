@@ -418,9 +418,15 @@ impl SessionFsm {
         input: &mut dyn crate::ports::InputPort,
         clock: &dyn crate::clock::MonotonicClock,
     ) -> Result<crate::policy::BatchStepOutcome, crate::policy::BatchDispatchError> {
+        let was_already_aborted = dispatcher.has_terminal_abort();
         match dispatcher.dispatch_next(&mut self.policy_gate, input, clock) {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
+                if was_already_aborted
+                    || matches!(err, crate::policy::BatchDispatchError::StaleBatch)
+                {
+                    return Err(err);
+                }
                 match err.abort_reason() {
                     Some(AbortReason::HwndMismatch) => {
                         let _ = self.apply(FsmEvent::HwndMismatch, None);

@@ -31,6 +31,25 @@ pub struct InteractiveRect {
 }
 
 impl InteractiveRect {
+    /// Converts a CSS-pixel client-area rectangle to physical device pixels using `scale`.
+    #[must_use]
+    pub fn to_physical(self, scale: f64) -> Self {
+        let effective_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        if (effective_scale - 1.0).abs() < f64::EPSILON {
+            return self;
+        }
+        Self {
+            x: (f64::from(self.x) * effective_scale).round() as i32,
+            y: (f64::from(self.y) * effective_scale).round() as i32,
+            width: (f64::from(self.width) * effective_scale).round() as i32,
+            height: (f64::from(self.height) * effective_scale).round() as i32,
+        }
+    }
+
     /// Returns `true` if `(px, py)` lies inside `[x, x + width) x [y, y + height)`.
     #[must_use]
     pub const fn contains(&self, px: i32, py: i32) -> bool {
@@ -77,13 +96,25 @@ impl OverlayClickThroughController {
         self.interactive_rects = rects;
     }
 
-    /// Evaluates cursor `(x, y)` against interactive control regions.
+    /// Evaluates cursor `(x, y)` against interactive control regions at 100% scale.
     #[must_use]
     pub fn evaluate_cursor(&mut self, cursor_x: i32, cursor_y: i32) -> HitTestDecision {
+        self.evaluate_cursor_with_scale(cursor_x, cursor_y, 1.0)
+    }
+
+    /// Evaluates physical client-area cursor `(client_x, client_y)` against CSS-pixel
+    /// interactive control rectangles scaled by `css_to_device_scale`.
+    #[must_use]
+    pub fn evaluate_cursor_with_scale(
+        &mut self,
+        client_x: i32,
+        client_y: i32,
+        css_to_device_scale: f64,
+    ) -> HitTestDecision {
         let hit_control = self
             .interactive_rects
             .iter()
-            .any(|rect| rect.contains(cursor_x, cursor_y));
+            .any(|rect| rect.to_physical(css_to_device_scale).contains(client_x, client_y));
 
         let click_through = !hit_control;
         self.currently_click_through = click_through;
@@ -155,8 +186,12 @@ pub mod win32 {
 
     use core_domain::DomainError;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{
+        GetLastError, SetLastError, BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows, GetClassNameW,
         GetCursorPos, GetWindowLongPtrW, RegisterClassW, SetLayeredWindowAttributes,
@@ -256,14 +291,33 @@ pub mod win32 {
         let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
         // SAFETY: Caller passes a valid Tauri/Win32 host HWND.
         unsafe {
+            SetLastError(Default::default());
             let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let get_err = GetLastError();
+            if current == 0 && get_err.0 != 0 {
+                return Err(DomainError::PortError(format!(
+                    "GetWindowLongPtrW(GWL_EXSTYLE) failed: {}",
+                    get_err.0
+                )));
+            }
+
             let desired = current
                 | WS_EX_NOACTIVATE.0 as isize
                 | WS_EX_TOPMOST.0 as isize
                 | WS_EX_LAYERED.0 as isize
                 | WS_EX_TOOLWINDOW.0 as isize;
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
-            let _ = SetWindowPos(
+
+            SetLastError(Default::default());
+            let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            let set_err = GetLastError();
+            if prev == 0 && set_err.0 != 0 {
+                return Err(DomainError::PortError(format!(
+                    "SetWindowLongPtrW(GWL_EXSTYLE) failed: {}",
+                    set_err.0
+                )));
+            }
+
+            SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
                 0,
@@ -271,7 +325,8 @@ pub mod win32 {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            )
+            .map_err(|err| DomainError::PortError(format!("SetWindowPos failed: {err}")))?;
         }
         apply_advisory_capture_exclusion(hwnd);
         Ok(())
@@ -306,6 +361,41 @@ pub mod win32 {
         }
     }
 
+    fn evaluate_cursor_in_client_coords(
+        host_hwnd: HWND,
+        screen_pt: POINT,
+    ) -> Result<super::HitTestDecision, DomainError> {
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: Valid `HWND` and `POINT` passed to `ClientToScreen` and `GetDpiForWindow`.
+        let ok = unsafe { ClientToScreen(host_hwnd, &mut origin) }.as_bool();
+        if !ok {
+            return Err(DomainError::PortError(
+                "ClientToScreen failed while resolving overlay client origin".to_string(),
+            ));
+        }
+
+        let dpi = unsafe { GetDpiForWindow(host_hwnd) };
+        let css_to_device_scale = if dpi > 0 {
+            f64::from(dpi) / 96.0
+        } else {
+            1.0
+        };
+
+        let client_x = screen_pt.x - origin.x;
+        let client_y = screen_pt.y - origin.y;
+
+        Ok(controller()
+            .lock()
+            .map(|mut guard| {
+                guard.evaluate_cursor_with_scale(client_x, client_y, css_to_device_scale)
+            })
+            .unwrap_or(super::HitTestDecision {
+                hit_interactive_control: false,
+                click_through: true,
+                wm_nchittest_code: super::HIT_TRANSPARENT,
+            }))
+    }
+
     /// Synchronizes `WS_EX_TRANSPARENT` across the host window and all WebView2 child HWNDs
     /// (`Chrome_WidgetWin_*`) based on the current `GetCursorPos` hit-test decision.
     pub fn poll_cursor_and_sync_click_through(host_hwnd: HWND) -> Result<bool, DomainError> {
@@ -316,10 +406,7 @@ pub mod win32 {
                 .map_err(|err| DomainError::PortError(format!("GetCursorPos failed: {err}")))?;
         }
 
-        let click_through = controller()
-            .lock()
-            .map(|mut guard| guard.evaluate_cursor(pt.x, pt.y).click_through)
-            .unwrap_or(true);
+        let click_through = evaluate_cursor_in_client_coords(host_hwnd, pt)?.click_through;
 
         sync_ex_style_transparent(host_hwnd, click_through);
 
@@ -365,8 +452,7 @@ pub mod win32 {
             WM_NCHITTEST => {
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
-                    if let Ok(mut guard) = controller().lock() {
-                        let decision = guard.evaluate_cursor(pt.x, pt.y);
+                    if let Ok(decision) = evaluate_cursor_in_client_coords(hwnd, pt) {
                         return LRESULT(decision.wm_nchittest_code);
                     }
                 }

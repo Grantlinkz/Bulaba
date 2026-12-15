@@ -268,6 +268,29 @@ pub(crate) async fn read_body_bytes_with_cancel(
     Ok(bytes.to_vec())
 }
 
+/// Maximum buffered SSE line length in bytes before rejecting oversized input.
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+
+fn validate_sse_chunk_line_limits(
+    pending_len: usize,
+    chunk: &[u8],
+    max_line_bytes: usize,
+) -> Result<(), DomainError> {
+    let mut current_len = pending_len;
+    for &byte in chunk {
+        current_len += 1;
+        if current_len > max_line_bytes {
+            return Err(DomainError::SchemaValidation(format!(
+                "SSE line exceeds maximum length of {max_line_bytes} bytes"
+            )));
+        }
+        if byte == b'\n' {
+            current_len = 0;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn accumulate_sse_suggestion(
     resp: reqwest::Response,
     mut cancel_rx: watch::Receiver<bool>,
@@ -297,6 +320,7 @@ pub(crate) async fn accumulate_sse_suggestion(
 
         let bytes = chunk_res
             .map_err(|err| DomainError::PortError(format!("SSE stream read error: {err}")))?;
+        validate_sse_chunk_line_limits(byte_buf.len(), &bytes, MAX_SSE_LINE_BYTES)?;
         byte_buf.extend_from_slice(&bytes);
 
         while let Some(newline_idx) = byte_buf.iter().position(|&b| b == b'\n') {

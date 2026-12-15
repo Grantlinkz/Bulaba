@@ -42,31 +42,77 @@ impl HardwareCredentialProvider {
     }
 }
 
-/// Decodes a Windows Credential Manager `CredentialBlob` (UTF-8 or UTF-16LE) without logging it.
+/// Explicit provisioning encoding for a Credential Manager `CredentialBlob`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialBlobEncoding {
+    /// Standard Windows Credential Manager UTF-16LE encoding (with optional trailing NULs).
+    Utf16Le,
+    /// Explicit UTF-8 encoding (with or without `utf8:` prefix / UTF-8 BOM).
+    Utf8,
+}
+
+/// Prefix marker for explicit UTF-8 credential blobs.
+pub const UTF8_CREDENTIAL_BLOB_PREFIX: &[u8] = b"utf8:";
+
+/// Decodes a Windows Credential Manager `CredentialBlob` according to the explicit encoding
+/// contract (`utf8:` prefix or UTF-8 BOM -> UTF-8; otherwise UTF-16LE per Windows Credential
+/// Manager provisioning) without logging it.
 pub fn decode_credential_blob(bytes: &[u8]) -> Result<String, DomainError> {
     if bytes.is_empty() {
         return Ok(String::new());
     }
 
-    if let Ok(utf8) = std::str::from_utf8(bytes) {
-        if !utf8.contains('\0') {
-            return Ok(utf8.to_string());
+    if let Some(rest) = bytes.strip_prefix(UTF8_CREDENTIAL_BLOB_PREFIX) {
+        return decode_credential_blob_with_encoding(rest, CredentialBlobEncoding::Utf8);
+    }
+
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return decode_credential_blob_with_encoding(rest, CredentialBlobEncoding::Utf8);
+    }
+
+    decode_credential_blob_with_encoding(bytes, CredentialBlobEncoding::Utf16Le)
+}
+
+/// Decodes a `CredentialBlob` using the caller-specified [`CredentialBlobEncoding`].
+pub fn decode_credential_blob_with_encoding(
+    bytes: &[u8],
+    encoding: CredentialBlobEncoding,
+) -> Result<String, DomainError> {
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+
+    match encoding {
+        CredentialBlobEncoding::Utf8 => {
+            let utf8 = std::str::from_utf8(bytes).map_err(|_| {
+                DomainError::PortError("invalid UTF-8 credential blob".to_string())
+            })?;
+            if utf8.contains('\0') {
+                return Err(DomainError::PortError(
+                    "UTF-8 credential blob must not contain interior NULs".to_string(),
+                ));
+            }
+            Ok(utf8.to_string())
+        }
+        CredentialBlobEncoding::Utf16Le => {
+            if bytes.len() % 2 != 0 {
+                return Err(DomainError::PortError(
+                    "UTF-16LE credential blob has odd byte length".to_string(),
+                ));
+            }
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            let decoded = String::from_utf16(&units).map_err(|_| {
+                DomainError::PortError("invalid UTF-16 credential blob".to_string())
+            })?;
+            Ok(decoded
+                .trim_start_matches('\u{FEFF}')
+                .trim_end_matches('\0')
+                .to_string())
         }
     }
-
-    if bytes.len() % 2 == 0 {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        let decoded = String::from_utf16(&units)
-            .map_err(|_| DomainError::PortError("invalid UTF-16 credential blob".to_string()))?;
-        return Ok(decoded.trim_end_matches('\0').to_string());
-    }
-
-    Err(DomainError::PortError(
-        "credential blob is neither valid UTF-8 nor UTF-16LE".to_string(),
-    ))
 }
 
 #[cfg(windows)]
@@ -157,14 +203,26 @@ mod tests {
     }
 
     #[test]
-    fn decode_credential_blob_handles_utf8_and_utf16le() {
-        assert_eq!(decode_credential_blob(b"companion-secret").unwrap(), "companion-secret");
+    fn decode_credential_blob_respects_contract_and_handles_ambiguous_utf16le() {
+        assert_eq!(
+            decode_credential_blob(b"utf8:companion-secret").unwrap(),
+            "companion-secret"
+        );
+        assert_eq!(
+            decode_credential_blob_with_encoding(b"companion-secret", CredentialBlobEncoding::Utf8)
+                .unwrap(),
+            "companion-secret"
+        );
 
         let utf16: Vec<u8> = "sk-test"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         assert_eq!(decode_credential_blob(&utf16).unwrap(), "sk-test");
+
+        // U+4142 in UTF-16LE is [0x42, 0x41], which is also valid NUL-free UTF-8 ("BA").
+        let ambiguous_utf16le = [0x42u8, 0x41u8];
+        assert_eq!(decode_credential_blob(&ambiguous_utf16le).unwrap(), "\u{4142}");
         assert_eq!(decode_credential_blob(&[]).unwrap(), "");
     }
 

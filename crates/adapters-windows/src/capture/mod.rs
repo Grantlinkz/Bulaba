@@ -7,6 +7,140 @@ use core_domain::buffers::{VideoFrame, AUDIO_SAMPLE_RATE_HZ};
 use core_domain::ports::{AudioPort, ScreenPort};
 use core_domain::DomainError;
 
+/// Stateful linear resampler that preserves fractional source phase and boundary samples
+/// across consecutive WASAPI packets while keeping the `16 kHz` exact-rate path unchanged.
+#[derive(Debug, Clone)]
+pub struct StreamingResampler {
+    src_rate: u32,
+    pos: f64,
+    prev_sample: Option<f32>,
+}
+
+impl StreamingResampler {
+    /// Creates a new [`StreamingResampler`] for `src_rate` Hz input.
+    #[must_use]
+    pub const fn new(src_rate: u32) -> Self {
+        Self {
+            src_rate,
+            pos: 0.0,
+            prev_sample: None,
+        }
+    }
+
+    /// Resets fractional phase and boundary state (e.g., on silent/gap packets).
+    pub fn reset(&mut self) {
+        self.pos = 0.0;
+        self.prev_sample = None;
+    }
+
+    /// Downmixes and resamples interleaved `f32` PCM (`channels >= 1`) to `16 kHz` mono `i16`.
+    pub fn push_f32(&mut self, interleaved: &[f32], channels: usize) -> Vec<i16> {
+        let Some(mono) = downmix_f32_to_mono(interleaved, channels) else {
+            return Vec::new();
+        };
+        self.process_mono(&mono)
+    }
+
+    /// Downmixes and resamples interleaved `i16` PCM (`channels >= 1`) to `16 kHz` mono `i16`.
+    pub fn push_i16(&mut self, interleaved: &[i16], channels: usize) -> Vec<i16> {
+        let Some(mono) = downmix_i16_to_mono(interleaved, channels) else {
+            return Vec::new();
+        };
+        self.process_mono(&mono)
+    }
+
+    fn process_mono(&mut self, mono: &[f32]) -> Vec<i16> {
+        if mono.is_empty() || self.src_rate == 0 {
+            return Vec::new();
+        }
+
+        if self.src_rate == AUDIO_SAMPLE_RATE_HZ {
+            self.prev_sample = mono.last().copied();
+            self.pos = 0.0;
+            return mono
+                .iter()
+                .map(|&s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+                .collect();
+        }
+
+        let ratio = f64::from(self.src_rate) / f64::from(AUDIO_SAMPLE_RATE_HZ);
+        let has_prev = self.prev_sample.is_some();
+        let total_len = mono.len() + usize::from(has_prev);
+        if total_len < 2 {
+            self.prev_sample = mono.last().copied();
+            return Vec::new();
+        }
+
+        let sample_at = |idx: usize| -> f32 {
+            if has_prev {
+                if idx == 0 {
+                    self.prev_sample.unwrap_or(0.0)
+                } else {
+                    mono[idx - 1]
+                }
+            } else {
+                mono[idx]
+            }
+        };
+
+        let mut out = Vec::with_capacity(
+            ((mono.len() as u64 * u64::from(AUDIO_SAMPLE_RATE_HZ)) / u64::from(self.src_rate))
+                as usize
+                + 1,
+        );
+
+        let max_idx0 = total_len - 2;
+        while self.pos >= 0.0 {
+            let idx0 = self.pos.floor() as usize;
+            if idx0 > max_idx0 {
+                break;
+            }
+            let frac = (self.pos - (idx0 as f64)) as f32;
+            let s0 = sample_at(idx0);
+            let s1 = sample_at(idx0 + 1);
+            let sample = s0 + (s1 - s0) * frac;
+            out.push((sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16);
+            self.pos += ratio;
+        }
+
+        self.pos -= (total_len - 1) as f64;
+        self.prev_sample = mono.last().copied();
+        out
+    }
+}
+
+fn downmix_f32_to_mono(interleaved: &[f32], channels: usize) -> Option<Vec<f32>> {
+    if interleaved.is_empty() || channels == 0 {
+        return None;
+    }
+    let frame_count = interleaved.len() / channels;
+    if frame_count == 0 {
+        return None;
+    }
+    let mut mono = Vec::with_capacity(frame_count);
+    for frame in interleaved.chunks_exact(channels) {
+        let sum: f32 = frame.iter().copied().sum();
+        mono.push((sum / (channels as f32)).clamp(-1.0, 1.0));
+    }
+    Some(mono)
+}
+
+fn downmix_i16_to_mono(interleaved: &[i16], channels: usize) -> Option<Vec<f32>> {
+    if interleaved.is_empty() || channels == 0 {
+        return None;
+    }
+    let frame_count = interleaved.len() / channels;
+    if frame_count == 0 {
+        return None;
+    }
+    let mut mono = Vec::with_capacity(frame_count);
+    for frame in interleaved.chunks_exact(channels) {
+        let sum: f32 = frame.iter().map(|&s| f32::from(s) / 32_768.0).sum();
+        mono.push((sum / (channels as f32)).clamp(-1.0, 1.0));
+    }
+    Some(mono)
+}
+
 /// Downmixes interleaved `f32` PCM (`channels >= 1`, `src_rate > 0`) to `16 kHz` mono `i16`.
 #[must_use]
 pub fn resample_f32_to_16khz_mono_i16(
@@ -14,21 +148,12 @@ pub fn resample_f32_to_16khz_mono_i16(
     channels: usize,
     src_rate: u32,
 ) -> Vec<i16> {
-    if interleaved.is_empty() || channels == 0 || src_rate == 0 {
+    if src_rate == 0 {
         return Vec::new();
     }
-
-    let frame_count = interleaved.len() / channels;
-    if frame_count == 0 {
+    let Some(mono) = downmix_f32_to_mono(interleaved, channels) else {
         return Vec::new();
-    }
-
-    let mut mono = Vec::with_capacity(frame_count);
-    for frame in interleaved.chunks_exact(channels) {
-        let sum: f32 = frame.iter().copied().sum();
-        mono.push((sum / (channels as f32)).clamp(-1.0, 1.0));
-    }
-
+    };
     resample_mono_f32_to_16khz_i16(&mono, src_rate)
 }
 
@@ -39,51 +164,17 @@ pub fn resample_i16_to_16khz_mono_i16(
     channels: usize,
     src_rate: u32,
 ) -> Vec<i16> {
-    if interleaved.is_empty() || channels == 0 || src_rate == 0 {
+    if src_rate == 0 {
         return Vec::new();
     }
-
-    let frame_count = interleaved.len() / channels;
-    if frame_count == 0 {
+    let Some(mono) = downmix_i16_to_mono(interleaved, channels) else {
         return Vec::new();
-    }
-
-    let mut mono = Vec::with_capacity(frame_count);
-    for frame in interleaved.chunks_exact(channels) {
-        let sum: f32 = frame.iter().map(|&s| f32::from(s) / 32_768.0).sum();
-        mono.push((sum / (channels as f32)).clamp(-1.0, 1.0));
-    }
-
+    };
     resample_mono_f32_to_16khz_i16(&mono, src_rate)
 }
 
 fn resample_mono_f32_to_16khz_i16(mono: &[f32], src_rate: u32) -> Vec<i16> {
-    if mono.is_empty() || src_rate == 0 {
-        return Vec::new();
-    }
-
-    if src_rate == AUDIO_SAMPLE_RATE_HZ {
-        return mono
-            .iter()
-            .map(|&s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
-            .collect();
-    }
-
-    let out_len = ((mono.len() as u64 * u64::from(AUDIO_SAMPLE_RATE_HZ)) / u64::from(src_rate))
-        .max(1) as usize;
-    let ratio = f64::from(src_rate) / f64::from(AUDIO_SAMPLE_RATE_HZ);
-    let mut out = Vec::with_capacity(out_len);
-
-    for i in 0..out_len {
-        let src_pos = (i as f64) * ratio;
-        let idx0 = (src_pos.floor() as usize).min(mono.len() - 1);
-        let idx1 = (idx0 + 1).min(mono.len() - 1);
-        let frac = (src_pos - (idx0 as f64)) as f32;
-        let sample = mono[idx0] + (mono[idx1] - mono[idx0]) * frac;
-        out.push((sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16);
-    }
-
-    out
+    StreamingResampler::new(src_rate).process_mono(mono)
 }
 
 /// Deterministic synthetic [`ScreenPort`] for CI and unit tests.
@@ -328,6 +419,7 @@ pub mod win32 {
                 }
                 if err.code() == DXGI_ERROR_ACCESS_LOST {
                     tracing::warn!("DXGI_ERROR_ACCESS_LOST observed; reinitializing duplication");
+                    drop(duplication);
                     self.duplication = None;
                     self.duplication =
                         Some(Self::create_duplication(&self.device, self.output_index)?);
@@ -399,14 +491,7 @@ pub mod win32 {
                 return Ok(frame);
             }
             if let Some(prev) = &self.last_frame {
-                self.sequence_id += 1;
-                return Ok(VideoFrame {
-                    sequence_id: self.sequence_id,
-                    timestamp_ms: now_ms,
-                    width: prev.width,
-                    height: prev.height,
-                    data: prev.data.clone(),
-                });
+                return Ok(prev.clone());
             }
             self.sequence_id += 1;
             Ok(VideoFrame {
@@ -427,6 +512,7 @@ pub mod win32 {
         sample_rate: u32,
         bits_per_sample: u16,
         is_float: bool,
+        resampler: super::StreamingResampler,
         com_initialized_here: bool,
     }
 
@@ -537,6 +623,7 @@ pub mod win32 {
                     sample_rate,
                     bits_per_sample,
                     is_float,
+                    resampler: super::StreamingResampler::new(sample_rate),
                     com_initialized_here,
                 })
             }
@@ -571,20 +658,14 @@ pub mod win32 {
                         if self.is_float && self.bits_per_sample == 32 {
                             let f32_slice =
                                 std::slice::from_raw_parts(data_ptr.cast::<f32>(), total_samples);
-                            out.extend(resample_f32_to_16khz_mono_i16(
-                                f32_slice,
-                                self.channels,
-                                self.sample_rate,
-                            ));
+                            out.extend(self.resampler.push_f32(f32_slice, self.channels));
                         } else if self.bits_per_sample == 16 {
                             let i16_slice =
                                 std::slice::from_raw_parts(data_ptr.cast::<i16>(), total_samples);
-                            out.extend(resample_i16_to_16khz_mono_i16(
-                                i16_slice,
-                                self.channels,
-                                self.sample_rate,
-                            ));
+                            out.extend(self.resampler.push_i16(i16_slice, self.channels));
                         }
+                    } else if is_silent {
+                        self.resampler.reset();
                     }
 
                     self.capture_client
@@ -617,6 +698,17 @@ mod tests {
         let mono = resample_f32_to_16khz_mono_i16(&stereo, 2, 48_000);
         assert_eq!(mono.len(), 160);
         assert!(mono.iter().all(|&s| (s - 16_383).abs() <= 2));
+    }
+
+    #[test]
+    fn streaming_resampler_preserves_phase_across_44100hz_packets() {
+        let mut resampler = StreamingResampler::new(44_100);
+        let packet = vec![0.25f32; 128];
+        let mut total = 0usize;
+        for _ in 0..441 {
+            total += resampler.push_f32(&packet, 1).len();
+        }
+        assert_eq!(total, 20_480);
     }
 
     #[test]

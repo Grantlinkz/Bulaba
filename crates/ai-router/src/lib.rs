@@ -163,6 +163,12 @@ impl AiRouter {
         })
     }
 
+    /// Returns `true` if a Cloud provider client is configured.
+    #[must_use]
+    pub const fn has_cloud_provider(&self) -> bool {
+        self.cloud.is_some()
+    }
+
     /// Cancels any in-flight inference requests (used on `panic_abort`).
     pub fn cancel_in_flight(&self) {
         let _ = self.cancel_tx.send(true);

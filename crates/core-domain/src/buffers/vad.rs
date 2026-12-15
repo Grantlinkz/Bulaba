@@ -123,17 +123,31 @@ impl VadDetector {
         }
 
         let is_speech = self.classify_frame(samples);
+        let cap = self.config.max_utterance_samples.max(1);
 
         match self.state {
             VadState::Silence => {
                 if is_speech {
                     self.consecutive_speech_frames += 1;
-                    self.pre_roll_samples.extend_from_slice(samples);
+                    let pre_roll_avail = cap.saturating_sub(self.pre_roll_samples.len());
+                    let pre_roll_copy = pre_roll_avail.min(samples.len());
+                    if pre_roll_copy > 0 {
+                        self.pre_roll_samples
+                            .extend_from_slice(&samples[..pre_roll_copy]);
+                    }
                     if self.consecutive_speech_frames >= self.config.min_speech_frames.max(1) {
                         self.state = VadState::Speech;
                         self.consecutive_silence_frames = 0;
                         self.utterance_samples.clear();
                         self.utterance_samples.append(&mut self.pre_roll_samples);
+                        if self.utterance_samples.len() >= cap {
+                            let pcm_samples = std::mem::take(&mut self.utterance_samples);
+                            self.continue_next_segment(&samples[pre_roll_copy..]);
+                            return VadEvent::SpeechEnded {
+                                timestamp_ms,
+                                pcm_samples,
+                            };
+                        }
                         return VadEvent::SpeechStarted { timestamp_ms };
                     }
                 } else {
@@ -143,21 +157,29 @@ impl VadDetector {
                 VadEvent::None
             }
             VadState::Speech => {
-                self.append_bounded(samples);
+                let copied = self.append_bounded(samples);
                 if is_speech {
                     self.consecutive_silence_frames = 0;
                 } else {
                     self.consecutive_silence_frames += 1;
                 }
 
-                let max_reached =
-                    self.utterance_samples.len() >= self.config.max_utterance_samples.max(1);
+                let max_reached = self.utterance_samples.len() >= cap;
                 let hangover_reached =
                     self.consecutive_silence_frames >= self.config.hangover_silence_frames.max(1);
 
-                if hangover_reached || max_reached {
+                if hangover_reached {
                     let pcm_samples = std::mem::take(&mut self.utterance_samples);
                     self.reset();
+                    return VadEvent::SpeechEnded {
+                        timestamp_ms,
+                        pcm_samples,
+                    };
+                }
+
+                if max_reached {
+                    let pcm_samples = std::mem::take(&mut self.utterance_samples);
+                    self.continue_next_segment(&samples[copied..]);
                     return VadEvent::SpeechEnded {
                         timestamp_ms,
                         pcm_samples,
@@ -169,7 +191,15 @@ impl VadDetector {
         }
     }
 
-    fn append_bounded(&mut self, samples: &[i16]) {
+    fn continue_next_segment(&mut self, remainder: &[i16]) {
+        self.state = VadState::Speech;
+        self.consecutive_speech_frames = self.config.min_speech_frames.max(1);
+        self.pre_roll_samples.clear();
+        self.utterance_samples.clear();
+        let _ = self.append_bounded(remainder);
+    }
+
+    fn append_bounded(&mut self, samples: &[i16]) -> usize {
         let cap = self.config.max_utterance_samples.max(1);
         let available = cap.saturating_sub(self.utterance_samples.len());
         let to_copy = available.min(samples.len());
@@ -177,6 +207,7 @@ impl VadDetector {
             self.utterance_samples
                 .extend_from_slice(&samples[..to_copy]);
         }
+        to_copy
     }
 
     fn classify_frame(&self, samples: &[i16]) -> bool {
@@ -319,5 +350,40 @@ mod tests {
         ));
         assert_eq!(vad.state(), VadState::Silence);
         assert_eq!(vad.buffered_samples_len(), 0);
+    }
+
+    #[test]
+    fn vad_enforces_max_utterance_during_onset_and_continues_active_segment() {
+        let mut vad = VadDetector::new(VadConfig {
+            min_speech_frames: 2,
+            hangover_silence_frames: 2,
+            max_utterance_samples: 500,
+            ..VadConfig::default()
+        });
+
+        let speech = synthetic_speech_frame(320, 4_000);
+        let silence = vec![0i16; 320];
+
+        assert_eq!(vad.process_frame(10, &speech), VadEvent::None);
+        match vad.process_frame(30, &speech) {
+            VadEvent::SpeechEnded {
+                timestamp_ms,
+                pcm_samples,
+            } => {
+                assert_eq!(timestamp_ms, 30);
+                assert_eq!(pcm_samples.len(), 500);
+            }
+            other => panic!("expected SpeechEnded at onset cap, got {other:?}"),
+        }
+        assert_eq!(vad.state(), VadState::Speech);
+        assert_eq!(vad.buffered_samples_len(), 140);
+
+        assert_eq!(vad.process_frame(50, &silence), VadEvent::None);
+        match vad.process_frame(70, &silence) {
+            VadEvent::SpeechEnded { pcm_samples, .. } => {
+                assert_eq!(pcm_samples.len(), 500);
+            }
+            other => panic!("expected SpeechEnded for continuation segment, got {other:?}"),
+        }
     }
 }

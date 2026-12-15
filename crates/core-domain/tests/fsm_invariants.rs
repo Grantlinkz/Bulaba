@@ -385,7 +385,7 @@ mod target_a_auto_tests {
 
         // 30 chars -> chunk 1 (25 chars), chunk 2 (5 chars)
         let payload = "abcdefghijklmnopqrstuvwxyz1234";
-        let mut dispatcher = StatefulBatchDispatcher::new(payload).unwrap();
+        let mut dispatcher = StatefulBatchDispatcher::new_for_gate(payload, fsm.policy_gate()).unwrap();
         let mut input = FakeInputPort {
             foreground_sequence: vec![0x1111, 0x9999],
             idx: 0,
@@ -665,7 +665,9 @@ mod target_a_auto_tests {
         )
         .unwrap();
 
-        let mut dispatcher = StatefulBatchDispatcher::new("abcdefghijklmnopqrstuvwxyz1234").unwrap();
+        let mut dispatcher =
+            StatefulBatchDispatcher::new_for_gate("abcdefghijklmnopqrstuvwxyz1234", fsm.policy_gate())
+                .unwrap();
         let mut input = FakeInputPort {
             foreground_sequence: vec![0x1111, 0x2222],
             idx: 0,
@@ -684,8 +686,9 @@ mod target_a_auto_tests {
 
     #[test]
     fn empty_batch_payload_is_rejected() {
+        let gate = ExecutionPolicyGate::new();
         assert_eq!(
-            StatefulBatchDispatcher::new("").unwrap_err(),
+            StatefulBatchDispatcher::new_for_gate("", &gate).unwrap_err(),
             DomainError::EmptyBatchPayload
         );
     }
@@ -724,7 +727,8 @@ mod target_a_auto_tests {
         };
         gate.validate_and_activate_token(&verifier, "tok-1", 500)
             .unwrap();
-        let mut dispatcher = StatefulBatchDispatcher::new("hello world 12345").unwrap();
+        let mut dispatcher =
+            StatefulBatchDispatcher::new_for_gate("hello world 12345", &gate).unwrap();
         let mut input = FailingInputPort;
         let clock = FakeClock { now_ms: 500 };
 
