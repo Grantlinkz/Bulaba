@@ -77,11 +77,15 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Initializes `AppState` with fail-closed defaults (`Idle`, `Local`, zero consent).
+    /// Initializes `AppState` with fail-closed defaults (`Idle`, `Local`, zero consent)
+    /// and environment-configured router/credential settings.
     pub fn new(session_id: impl Into<String>) -> Result<Self, DomainError> {
         let session_id = session_id.into();
-        let credentials = Arc::new(HardwareCredentialProvider::default());
-        let router = AiRouter::new(AiRouterConfig::default(), credentials)?;
+        let cred_prefix = ai_router::env::env_string("BULABA_CREDENTIAL_PREFIX").unwrap_or_else(
+            || adapters_hardware_tap::credentials::DEFAULT_CREDENTIAL_PREFIX.to_string(),
+        );
+        let credentials = Arc::new(HardwareCredentialProvider::new(cred_prefix));
+        let router = AiRouter::new(AiRouterConfig::from_env(), credentials)?;
         Self::with_router(session_id, router)
     }
 
@@ -511,9 +515,12 @@ fn spawn_hardware_tap_producer(app_handle: tauri::AppHandle, state: Arc<AppState
 
 /// Boots the Tauri v2 read-only companion host (`build-target-b`).
 pub fn run() -> Result<(), String> {
+    let _ = ai_router::env::load_dotenv();
     init_structured_logging();
 
-    let app_state = AppState::new("target-b-session")
+    let session_id = ai_router::env::env_string("BULABA_SESSION_ID")
+        .unwrap_or_else(|| "target-b-session".to_string());
+    let app_state = AppState::new(session_id)
         .map(Arc::new)
         .map_err(|err| {
             tracing::error!(error = %err, "Failed to initialize build-target-b AppState");

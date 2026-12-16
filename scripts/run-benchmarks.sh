@@ -5,6 +5,27 @@ set -euo pipefail
 # Executes isolated crate suites (matching CI's --exclude / per-crate isolation;
 # never unified `cargo test --workspace`).
 
+# Load `.env` overrides if present without overriding already-exported variables.
+if [ -f ".env" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ""|\#*) continue ;;
+    esac
+    line="${line#export }"
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="$(printf '%s' "$key" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [ -n "$key" ] && [ -z "${!key+x}" ]; then
+      val="${val#\"}"
+      val="${val%\"}"
+      val="${val#\'}"
+      val="${val%\'}"
+      export "$key=$val"
+    fi
+  done < ".env"
+fi
+
 RUN_LIVE="${BULABA_RUN_LIVE_BENCHMARKS:-0}"
 if [ "${1:-}" = "--live" ]; then
   RUN_LIVE="1"

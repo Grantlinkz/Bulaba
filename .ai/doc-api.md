@@ -22,6 +22,8 @@ The `ai-router` crate wraps localhost-bound offline models (`127.0.0.1` Ollama /
 
 ### `ai-router` Rust Surface (`crates/ai-router`)
 - `AiRouter`: Implements `core_domain::ports::InferencePort` (panic-free sync/async bridge + `cancel_in_flight()` for `panic_abort`) and exposes async `healthz()`, `ready(mode)`, `infer_async(request)`, and `transcribe_audio(mode, pcm_bytes, language, idempotency_key, request_id)`.
+- `env` (`crates/ai-router/src/env.rs`): 12-Factor `.env` loader (`load_dotenv()`, `load_dotenv_from_path()`) and typed env readers (`env_string`, `env_bool`, `env_positive_u64`, `env_positive_usize`); process env vars always take precedence over `.env`, and `.env` values are never logged.
+- `AiRouterConfig::from_env()`, `LocalProviderConfig::from_env()`, `CloudProviderConfig::from_env()`, `SecurityPolicy::from_env()`: Load non-secret runtime settings from `.env` / environment variables (documented in `.env.example`), keeping `cloud_consent_confirmed` fail-closed `false` at boot.
 - `CredentialProvider`: Trait abstracting OS Keychain / Windows Credential Manager secret lookup (`get_secret(key)`).
 - **Security & Containment**: Loopback-only enforcement (`127.0.0.1`, `::1`, `localhost`) in Local Mode, `DomainError::CloudConsentRequired` gate and PII/secret redaction in Cloud Mode, prompt-injection delimiters (`<<<BULABA_UNTRUSTED_OCR_START/END>>>`, `<<<BULABA_UNTRUSTED_TRANSCRIPT_START/END>>>`), and no silent Local-to-Cloud failover without explicit `cloud_consent_confirmed`.
 

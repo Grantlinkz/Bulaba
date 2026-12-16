@@ -87,18 +87,22 @@ pub struct AppState {
     pub input_abort_signal: InterruptibleAbortSignal,
     pub input_adapter: Mutex<WindowsInputAdapter>,
     os_input_ready_override: Option<bool>,
+    capability_ttl_ms: u64,
     trace_counter: AtomicU64,
 }
 
 impl AppState {
-    /// Initializes `AppState` with fail-closed defaults (`Idle`, `Local`, zero consent).
+    /// Initializes `AppState` with fail-closed defaults (`Idle`, `Local`, zero consent)
+    /// and environment-configured router/credential settings.
     pub fn new(session_id: impl Into<String>) -> Result<Self, DomainError> {
         let session_id = session_id.into();
-        let credentials = Arc::new(WindowsCredentialProvider::default());
+        let cred_prefix = ai_router::env::env_string("BULABA_CREDENTIAL_PREFIX")
+            .unwrap_or_else(|| adapters_windows::credentials::DEFAULT_CREDENTIAL_PREFIX.to_string());
+        let credentials = Arc::new(WindowsCredentialProvider::new(cred_prefix));
         let token_authority = Arc::new(HmacCapabilityAuthority::from_credentials_or_ephemeral(
             credentials.as_ref(),
         )?);
-        let router = AiRouter::new(AiRouterConfig::default(), credentials)?;
+        let router = AiRouter::new(AiRouterConfig::from_env(), credentials)?;
         let abort_signal = InterruptibleAbortSignal::new();
         let adapter = WindowsInputAdapter::new(abort_signal.clone());
         Self::with_components_and_input(
@@ -141,6 +145,8 @@ impl AppState {
         os_input_ready_override: Option<bool>,
     ) -> Result<Self, DomainError> {
         let session_id = session_id.into();
+        let capability_ttl_ms = ai_router::env::env_positive_u64("BULABA_CAPABILITY_TTL_MS")
+            .unwrap_or(DEFAULT_CAPABILITY_TTL_MS);
         Ok(Self {
             fsm: Mutex::new(SessionFsm::new(session_id.clone())),
             media: Mutex::new(MediaPipelineState::default()),
@@ -151,6 +157,7 @@ impl AppState {
             input_abort_signal,
             input_adapter: Mutex::new(input_adapter),
             os_input_ready_override,
+            capability_ttl_ms,
             session_id,
             trace_counter: AtomicU64::new(1),
         })
@@ -699,19 +706,20 @@ fn issue_capability_token(
         return Err("Presenting.Auto OS input permissions/preflight check failed".to_string());
     }
     let now_ms = state.clock.now_ms();
+    let ttl_ms = state.capability_ttl_ms;
     let token = state
         .token_authority
         .mint_token(
             &state.session_id,
             now_ms,
-            DEFAULT_CAPABILITY_TTL_MS,
+            ttl_ms,
             target_hwnd_allowlist.clone(),
         )
         .map_err(|e| e.to_string())?;
 
     Ok(IssuedCapabilityToken {
         capability_token: token,
-        expires_at_ms: now_ms.saturating_add(DEFAULT_CAPABILITY_TTL_MS),
+        expires_at_ms: now_ms.saturating_add(ttl_ms),
         hwnd_allowlist: target_hwnd_allowlist,
     })
 }
@@ -831,9 +839,12 @@ pub async fn process_media_tick(
 
 /// Boots the Build Target A Tauri v2 application.
 pub fn run() {
+    let _ = ai_router::env::load_dotenv();
     init_structured_logging();
 
-    let app_state = match AppState::new("bulaba-target-a-session") {
+    let session_id = ai_router::env::env_string("BULABA_SESSION_ID")
+        .unwrap_or_else(|| "bulaba-target-a-session".to_string());
+    let app_state = match AppState::new(session_id) {
         Ok(state) => Arc::new(state),
         Err(err) => {
             tracing::error!(error = %err, "failed to initialize Build Target A state");
