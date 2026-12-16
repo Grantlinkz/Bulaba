@@ -34,6 +34,24 @@ impl Default for SecurityPolicy {
     }
 }
 
+impl SecurityPolicy {
+    /// Builds [`SecurityPolicy`] from environment variables (falling back to defaults).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut policy = Self::default();
+        if let Some(max_ocr) = crate::env::env_positive_usize("BULABA_MAX_OCR_CHARS") {
+            policy.max_ocr_chars = max_ocr;
+        }
+        if let Some(max_tx) = crate::env::env_positive_usize("BULABA_MAX_TRANSCRIPT_CHARS") {
+            policy.max_transcript_chars = max_tx;
+        }
+        if let Some(redact) = crate::env::env_bool("BULABA_REDACT_PII_ON_CLOUD_EGRESS") {
+            policy.redact_pii_on_cloud_egress = redact;
+        }
+        policy
+    }
+}
+
 /// Enforces that Local Mode endpoints are strictly bound to loopback addresses
 /// (`127.0.0.1`, `::1`, or `localhost`) to prevent accidental external egress.
 pub fn validate_loopback_url(raw_url: &str) -> Result<Url, DomainError> {

@@ -7,6 +7,7 @@
 
 pub mod cloud;
 pub mod contract;
+pub mod env;
 pub mod local;
 pub mod security;
 
@@ -101,6 +102,45 @@ impl Default for AiRouterConfig {
             pool_max_idle_per_host: 8,
             security: SecurityPolicy::default(),
         }
+    }
+}
+
+impl AiRouterConfig {
+    /// Builds [`AiRouterConfig`] from process environment variables (call
+    /// [`env::load_dotenv`] at binary startup first if `.env` overrides are desired).
+    ///
+    /// Fail-closed invariant: `cloud_consent_confirmed` always boots `false` regardless
+    /// of environment configuration.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut cfg = Self {
+            local: LocalProviderConfig::from_env(),
+            cloud: None,
+            cloud_consent_confirmed: false,
+            consented_failover_to_cloud: false,
+            stream_by_default: false,
+            connect_timeout: Duration::from_millis(500),
+            pool_max_idle_per_host: 8,
+            security: SecurityPolicy::from_env(),
+        };
+
+        if crate::env::env_bool("BULABA_CLOUD_ENABLED").unwrap_or(false) {
+            cfg.cloud = Some(CloudProviderConfig::from_env());
+        }
+        if let Some(failover) = crate::env::env_bool("BULABA_CLOUD_FAILOVER_ON_LOCAL_ERROR") {
+            cfg.consented_failover_to_cloud = failover;
+        }
+        if let Some(stream) = crate::env::env_bool("BULABA_AI_STREAM_BY_DEFAULT") {
+            cfg.stream_by_default = stream;
+        }
+        if let Some(ms) = crate::env::env_positive_u64("BULABA_AI_CONNECT_TIMEOUT_MS") {
+            cfg.connect_timeout = Duration::from_millis(ms);
+        }
+        if let Some(pool) = crate::env::env_positive_usize("BULABA_AI_POOL_MAX_IDLE_PER_HOST") {
+            cfg.pool_max_idle_per_host = pool;
+        }
+
+        cfg
     }
 }
 
@@ -481,4 +521,60 @@ fn enforce_talking_points_cap(
         )));
     }
     Ok(suggestion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::CloudProviderKind;
+
+    #[test]
+    fn ai_router_config_from_env_applies_overrides_and_keeps_consent_fail_closed() {
+        let vars = [
+            ("BULABA_LOCAL_BASE_URL", "http://127.0.0.1:11439"),
+            ("BULABA_LOCAL_CHAT_MODEL", "qwen2.5-vl"),
+            ("BULABA_LOCAL_STT_MODEL", "whisper-large-v3"),
+            ("BULABA_LOCAL_REQUEST_TIMEOUT_MS", "2100"),
+            ("BULABA_CLOUD_ENABLED", "true"),
+            ("BULABA_CLOUD_PROVIDER", "gemini"),
+            ("BULABA_CLOUD_BASE_URL", "https://generativelanguage.googleapis.com"),
+            ("BULABA_CLOUD_CHAT_MODEL", "gemini-2.5-flash"),
+            ("BULABA_CLOUD_CREDENTIAL_KEY", "bulaba.cloud.gemini"),
+            ("BULABA_CLOUD_REQUEST_TIMEOUT_MS", "1100"),
+            ("BULABA_AI_STREAM_BY_DEFAULT", "true"),
+            ("BULABA_AI_CONNECT_TIMEOUT_MS", "450"),
+            ("BULABA_AI_POOL_MAX_IDLE_PER_HOST", "4"),
+            ("BULABA_MAX_OCR_CHARS", "4096"),
+            ("BULABA_MAX_TRANSCRIPT_CHARS", "6000"),
+            ("BULABA_REDACT_PII_ON_CLOUD_EGRESS", "true"),
+        ];
+
+        for (k, v) in vars {
+            std::env::set_var(k, v);
+        }
+
+        let cfg = AiRouterConfig::from_env();
+        assert_eq!(cfg.local.base_url, "http://127.0.0.1:11439");
+        assert_eq!(cfg.local.chat_model, "qwen2.5-vl");
+        assert_eq!(cfg.local.stt_model, "whisper-large-v3");
+        assert_eq!(cfg.local.request_timeout, Duration::from_millis(2100));
+        assert!(!cfg.cloud_consent_confirmed);
+        assert!(cfg.stream_by_default);
+        assert_eq!(cfg.connect_timeout, Duration::from_millis(450));
+        assert_eq!(cfg.pool_max_idle_per_host, 4);
+        assert_eq!(cfg.security.max_ocr_chars, 4096);
+        assert_eq!(cfg.security.max_transcript_chars, 6000);
+        assert!(cfg.security.redact_pii_on_cloud_egress);
+
+        let cloud = cfg.cloud.expect("cloud config enabled");
+        assert_eq!(cloud.provider, CloudProviderKind::Gemini);
+        assert_eq!(cloud.base_url, "https://generativelanguage.googleapis.com");
+        assert_eq!(cloud.chat_model, "gemini-2.5-flash");
+        assert_eq!(cloud.credential_key, "bulaba.cloud.gemini");
+        assert_eq!(cloud.request_timeout, Duration::from_millis(1100));
+
+        for (k, _) in vars {
+            std::env::remove_var(k);
+        }
+    }
 }

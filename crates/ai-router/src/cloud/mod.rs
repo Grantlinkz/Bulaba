@@ -44,6 +44,18 @@ impl CloudProviderKind {
             Self::Claude => "claude",
         }
     }
+
+    /// Parses a provider identifier from environment configuration.
+    #[must_use]
+    pub fn from_env_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai_compatible" | "openai-compatible" => Some(Self::OpenAiCompatible),
+            "deepgram" => Some(Self::Deepgram),
+            "gemini" => Some(Self::Gemini),
+            "claude" | "anthropic" => Some(Self::Claude),
+            _ => None,
+        }
+    }
 }
 
 /// Configuration for explicit-consent Cloud Mode inference & STT.
@@ -67,6 +79,40 @@ impl Default for CloudProviderConfig {
             credential_key: "bulaba.cloud.openai".to_string(),
             request_timeout: Duration::from_millis(1150),
         }
+    }
+}
+
+impl CloudProviderConfig {
+    /// Builds [`CloudProviderConfig`] from environment variables (falling back to defaults).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Some(raw_provider) = crate::env::env_string("BULABA_CLOUD_PROVIDER") {
+            if let Some(kind) = CloudProviderKind::from_env_str(&raw_provider) {
+                cfg.provider = kind;
+            } else {
+                tracing::warn!(
+                    env_var = "BULABA_CLOUD_PROVIDER",
+                    "unknown cloud provider; using default"
+                );
+            }
+        }
+        if let Some(url) = crate::env::env_string("BULABA_CLOUD_BASE_URL") {
+            cfg.base_url = url;
+        }
+        if let Some(model) = crate::env::env_string("BULABA_CLOUD_CHAT_MODEL") {
+            cfg.chat_model = model;
+        }
+        if let Some(stt) = crate::env::env_string("BULABA_CLOUD_STT_MODEL") {
+            cfg.stt_model = stt;
+        }
+        if let Some(key) = crate::env::env_string("BULABA_CLOUD_CREDENTIAL_KEY") {
+            cfg.credential_key = key;
+        }
+        if let Some(ms) = crate::env::env_positive_u64("BULABA_CLOUD_REQUEST_TIMEOUT_MS") {
+            cfg.request_timeout = Duration::from_millis(ms);
+        }
+        cfg
     }
 }
 

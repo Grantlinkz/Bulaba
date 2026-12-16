@@ -38,6 +38,30 @@ impl Default for LocalProviderConfig {
     }
 }
 
+impl LocalProviderConfig {
+    /// Builds [`LocalProviderConfig`] from environment variables (falling back to defaults).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Some(url) = crate::env::env_string("BULABA_LOCAL_BASE_URL") {
+            cfg.base_url = url;
+        }
+        if let Some(model) = crate::env::env_string("BULABA_LOCAL_CHAT_MODEL") {
+            cfg.chat_model = model;
+        }
+        if let Some(stt) = crate::env::env_string("BULABA_LOCAL_STT_MODEL") {
+            cfg.stt_model = stt;
+        }
+        if let Some(key) = crate::env::env_string("BULABA_LOCAL_BEARER_TOKEN_KEY") {
+            cfg.bearer_token_key = Some(key);
+        }
+        if let Some(ms) = crate::env::env_positive_u64("BULABA_LOCAL_REQUEST_TIMEOUT_MS") {
+            cfg.request_timeout = Duration::from_millis(ms);
+        }
+        cfg
+    }
+}
+
 /// HTTP client for Local Mode (`127.0.0.1` / `::1` / `localhost` enforced).
 #[derive(Debug, Clone)]
 pub struct LocalClient {
