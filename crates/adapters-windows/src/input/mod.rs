@@ -220,6 +220,7 @@ pub fn validate_preflight_target(
 #[derive(Debug, Clone)]
 pub struct InterruptibleAbortSignal {
     aborted: Arc<AtomicBool>,
+    abort_epoch: Arc<AtomicU64>,
     notify: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -235,12 +236,20 @@ impl InterruptibleAbortSignal {
     pub fn new() -> Self {
         Self {
             aborted: Arc::new(AtomicBool::new(false)),
+            abort_epoch: Arc::new(AtomicU64::new(0)),
             notify: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
 
+    /// Returns the current monotonic panic epoch.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.abort_epoch.load(Ordering::SeqCst)
+    }
+
     /// Triggers abort immediately and wakes all waiting threads.
     pub fn trigger_abort(&self) {
+        self.abort_epoch.fetch_add(1, Ordering::SeqCst);
         self.aborted.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.notify.0.lock() {
             *guard = true;
@@ -254,6 +263,20 @@ impl InterruptibleAbortSignal {
         if let Ok(mut guard) = self.notify.0.lock() {
             *guard = false;
         }
+    }
+
+    /// Clears the abort flag only if no new panic arrived since `expected_epoch`.
+    #[must_use]
+    pub fn reset_if_epoch(&self, expected_epoch: u64) -> bool {
+        if let Ok(mut guard) = self.notify.0.lock() {
+            if self.abort_epoch.load(Ordering::SeqCst) != expected_epoch {
+                return false;
+            }
+            self.aborted.store(false, Ordering::SeqCst);
+            *guard = false;
+            return true;
+        }
+        false
     }
 
     /// Returns `true` if abort has been triggered.
@@ -760,7 +783,7 @@ mod win32 {
             let units = ch.encode_utf16(&mut utf16);
             let mut inputs = Vec::with_capacity(units.len() * 2);
 
-            for &unit in units {
+            for &unit in units.iter() {
                 inputs.push(INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {

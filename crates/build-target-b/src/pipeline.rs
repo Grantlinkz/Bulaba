@@ -200,7 +200,7 @@ pub fn ingest_hardware_tap_step<U: UvcFrameBackend, A: UacAudioBackend>(
     let uvc_present = screen.device_present();
     let uac_present = audio_read_ok && audio.device_present();
     let video_status = if screen_poll_err {
-        HardwareTapStatus::Degraded
+        HardwareTapStatus::SignalDegraded
     } else {
         screen.status()
     };

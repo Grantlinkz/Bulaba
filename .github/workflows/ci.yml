@@ -96,9 +96,9 @@ jobs:
           $violations = @()
 
           if (Test-Path "crates") {
-            # Disallow raw stdout/debug macros in production crate sources (allow in tests/benches)
+            # Disallow raw stdout/debug macros in production crate sources (allow in tests/benches and Cargo build.rs)
             $srcFiles = Get-ChildItem -Path "crates" -Recurse -Include *.rs | Where-Object {
-              $_.FullName -notmatch "\\tests\\" -and $_.FullName -notmatch "\\benches\\"
+              $_.FullName -notmatch "\\tests\\" -and $_.FullName -notmatch "\\benches\\" -and $_.Name -ne "build.rs"
             }
             foreach ($f in $srcFiles) {
               $matches = Select-String -Path $f.FullName -Pattern "\b(println!|eprintln!|dbg!)\s*\("

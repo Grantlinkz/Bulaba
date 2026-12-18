@@ -181,7 +181,7 @@ pub fn pcm_i16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
 /// Executes a gated VAD-to-FSM-to-AI inference cycle without holding `SessionFsm` locks across `.await`.
 pub async fn run_vad_inference_cycle(
     fsm_lock: &Mutex<SessionFsm>,
-    media_lock: &Mutex<MediaPipelineState>,
+    _media_lock: &Mutex<MediaPipelineState>,
     ai_router: &Arc<RwLock<AiRouter>>,
     clock: &StdMonotonicClock,
     session_id: &str,
@@ -195,7 +195,7 @@ pub async fn run_vad_inference_cycle(
     let start_ms = clock.now_ms();
 
     // Phase 1: Synchronous FSM gate + transition (lock released before any `.await`).
-    let (ai_mode, has_video) = {
+    let ai_mode = {
         let mut fsm = fsm_lock
             .lock()
             .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
@@ -211,7 +211,6 @@ pub async fn run_vad_inference_cycle(
             FsmState::Idle | FsmState::Presenting(_) => {}
         }
 
-        let _ = media_lock;
         fsm.apply(FsmEvent::TriggerCapture, None)?;
         fsm.apply(FsmEvent::CaptureCompleted, None)?;
 

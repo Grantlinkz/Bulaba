@@ -502,9 +502,11 @@ mod target_a_auto_tests {
         )
         .unwrap();
 
-        let mut old_batch =
-            StatefulBatchDispatcher::new_for_gate("abcdefghijklmnopqrstuvwxyz1234", fsm.policy_gate())
-                .unwrap();
+        let mut old_batch = StatefulBatchDispatcher::new_for_gate(
+            "abcdefghijklmnopqrstuvwxyz1234",
+            fsm.policy_gate(),
+        )
+        .unwrap();
         let mut input = FakeInputPort {
             foreground_sequence: vec![0x1111, 0x1111],
             idx: 0,
@@ -665,9 +667,11 @@ mod target_a_auto_tests {
         )
         .unwrap();
 
-        let mut dispatcher =
-            StatefulBatchDispatcher::new_for_gate("abcdefghijklmnopqrstuvwxyz1234", fsm.policy_gate())
-                .unwrap();
+        let mut dispatcher = StatefulBatchDispatcher::new_for_gate(
+            "abcdefghijklmnopqrstuvwxyz1234",
+            fsm.policy_gate(),
+        )
+        .unwrap();
         let mut input = FakeInputPort {
             foreground_sequence: vec![0x1111, 0x2222],
             idx: 0,
@@ -700,7 +704,11 @@ mod target_a_auto_tests {
             fn foreground_hwnd(&self) -> Result<u64, DomainError> {
                 Err(DomainError::PortError("UIA bridge offline".to_string()))
             }
-            fn preflight_hit_test(&self, _: &ProposedAction, _: &[u64]) -> Result<u64, DomainError> {
+            fn preflight_hit_test(
+                &self,
+                _: &ProposedAction,
+                _: &[u64],
+            ) -> Result<u64, DomainError> {
                 unreachable!()
             }
             fn send_text_chunk(&mut self, _: u64, _: &str) -> Result<(), DomainError> {
@@ -732,7 +740,9 @@ mod target_a_auto_tests {
         let mut input = FailingInputPort;
         let clock = FakeClock { now_ms: 500 };
 
-        let err = dispatcher.dispatch_next(&mut gate, &mut input, &clock).unwrap_err();
+        let err = dispatcher
+            .dispatch_next(&mut gate, &mut input, &clock)
+            .unwrap_err();
         assert!(matches!(
             err,
             BatchDispatchError::AdapterFailure {

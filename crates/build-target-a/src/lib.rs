@@ -6,7 +6,7 @@
 pub mod pipeline;
 pub mod token;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use adapters_windows::input::{
@@ -49,6 +49,8 @@ pub struct SessionStateSnapshot {
     pub cloud_consent_granted: bool,
     pub os_input_permission_ready: bool,
     pub abort_reason: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// Payload emitted on `fsm://state-changed`.
@@ -75,10 +77,18 @@ pub struct IssuedCapabilityToken {
     pub hwnd_allowlist: Vec<u64>,
 }
 
+#[derive(Debug, Default)]
+struct SessionExtras {
+    authorized_hwnd_allowlist: Option<Vec<u64>>,
+    last_abort_reason: Option<AbortReason>,
+    revision: u64,
+}
+
 /// Shared backend state managed by Tauri v2.
 pub struct AppState {
     pub session_id: String,
     pub fsm: Mutex<SessionFsm>,
+    extras: Mutex<SessionExtras>,
     pub media: Mutex<MediaPipelineState>,
     pub ai_router: Arc<RwLock<AiRouter>>,
     pub ai_mode_lock: tokio::sync::Mutex<()>,
@@ -87,6 +97,7 @@ pub struct AppState {
     pub input_abort_signal: InterruptibleAbortSignal,
     pub input_adapter: Mutex<WindowsInputAdapter>,
     os_input_ready_override: Option<bool>,
+    panic_hotkey_registered: AtomicBool,
     capability_ttl_ms: u64,
     trace_counter: AtomicU64,
 }
@@ -149,6 +160,7 @@ impl AppState {
             .unwrap_or(DEFAULT_CAPABILITY_TTL_MS);
         Ok(Self {
             fsm: Mutex::new(SessionFsm::new(session_id.clone())),
+            extras: Mutex::new(SessionExtras::default()),
             media: Mutex::new(MediaPipelineState::default()),
             ai_router: Arc::new(RwLock::new(router)),
             ai_mode_lock: tokio::sync::Mutex::new(()),
@@ -157,6 +169,7 @@ impl AppState {
             input_abort_signal,
             input_adapter: Mutex::new(input_adapter),
             os_input_ready_override,
+            panic_hotkey_registered: AtomicBool::new(os_input_ready_override.is_some()),
             capability_ttl_ms,
             session_id,
             trace_counter: AtomicU64::new(1),
@@ -170,12 +183,21 @@ impl AppState {
         format!("{}-trace-{seq}", self.session_id)
     }
 
+    /// Records whether the global `Ctrl+Shift+Escape` panic hotkey is active.
+    pub fn set_panic_hotkey_registered(&self, registered: bool) {
+        self.panic_hotkey_registered
+            .store(registered, Ordering::Release);
+    }
+
     /// Verifies Windows OS input / UIA COM / desktop readiness (fail-closed `false` on
-    /// non-Windows or initialization failure; deterministic override in tests).
+    /// non-Windows, missing panic hotkey registration, or initialization failure;
+    /// deterministic override in tests).
     #[must_use]
     pub fn os_input_permission_ready(&self) -> bool {
-        self.os_input_ready_override
-            .unwrap_or_else(preflight_os_input_ready)
+        if let Some(override_val) = self.os_input_ready_override {
+            return override_val;
+        }
+        self.panic_hotkey_registered.load(Ordering::Acquire) && preflight_os_input_ready()
     }
 
     /// Returns a sanitized snapshot of the current FSM state.
@@ -184,10 +206,15 @@ impl AppState {
             .fsm
             .lock()
             .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
+        let extras = self
+            .extras
+            .lock()
+            .map_err(|_| DomainError::PortError("SessionExtras lock poisoned".to_string()))?;
         Ok(snapshot_from_fsm(
             &self.session_id,
             &fsm,
             self.os_input_permission_ready(),
+            &extras,
         ))
     }
 
@@ -223,7 +250,8 @@ impl AppState {
                 .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
             fsm.policy_gate_mut().trigger_panic();
             let _ = fsm.apply(FsmEvent::PanicAbort, None)?;
-            if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
+            let entered_containment = matches!(fsm.state(), FsmState::ContainmentAborting { .. });
+            if entered_containment {
                 let _ = fsm.apply(
                     FsmEvent::ContainmentCompleted {
                         revert_to_idle: false,
@@ -231,7 +259,21 @@ impl AppState {
                     None,
                 )?;
             }
-            snapshot_from_fsm(&self.session_id, &fsm, self.os_input_permission_ready())
+            let mut extras = self
+                .extras
+                .lock()
+                .map_err(|_| DomainError::PortError("SessionExtras lock poisoned".to_string()))?;
+            extras.authorized_hwnd_allowlist = None;
+            if entered_containment {
+                extras.last_abort_reason = Some(AbortReason::PanicHotkey);
+            }
+            extras.revision = extras.revision.saturating_add(1);
+            snapshot_from_fsm(
+                &self.session_id,
+                &fsm,
+                self.os_input_permission_ready(),
+                &extras,
+            )
         };
 
         let latency_ms = self.clock.now_ms().saturating_sub(start_ms);
@@ -273,6 +315,7 @@ impl AppState {
             ));
         }
 
+        let pre_rearm_epoch = self.input_abort_signal.epoch();
         let now_ms = self.clock.now_ms();
         let mut fsm = self
             .fsm
@@ -294,16 +337,16 @@ impl AppState {
                 .all(|hwnd| claims.hwnd_allowlist.contains(hwnd))
         });
 
+        let mut extras = self
+            .extras
+            .lock()
+            .map_err(|_| DomainError::PortError("SessionExtras lock poisoned".to_string()))?;
+
         if !claims_allowlist_ok {
-            let _ = fsm.apply(FsmEvent::InvalidToken, None);
-            if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
-                let _ = fsm.apply(
-                    FsmEvent::ContainmentCompleted {
-                        revert_to_idle: false,
-                    },
-                    None,
-                );
-            }
+            apply_containment_revert(&mut fsm, AbortReason::InvalidToken);
+            extras.authorized_hwnd_allowlist = None;
+            extras.last_abort_reason = Some(AbortReason::InvalidToken);
+            extras.revision = extras.revision.saturating_add(1);
             tracing::warn!(
                 session_id = %self.session_id,
                 bulaba_containment_aborts_total = 1u64,
@@ -313,10 +356,24 @@ impl AppState {
             return Err(DomainError::ContainmentAbort(AbortReason::InvalidToken));
         }
 
+        if !self.input_abort_signal.reset_if_epoch(pre_rearm_epoch) {
+            fsm.policy_gate_mut().trigger_panic();
+            apply_containment_revert(&mut fsm, AbortReason::PanicHotkey);
+            extras.authorized_hwnd_allowlist = None;
+            extras.last_abort_reason = Some(AbortReason::PanicHotkey);
+            extras.revision = extras.revision.saturating_add(1);
+            return Err(DomainError::ContainmentAbort(AbortReason::PanicHotkey));
+        }
+
+        extras.authorized_hwnd_allowlist = Some(target_hwnd_allowlist);
+        extras.last_abort_reason = None;
+        extras.revision = extras.revision.saturating_add(1);
+
         Ok(snapshot_from_fsm(
             &self.session_id,
             &fsm,
             self.os_input_permission_ready(),
+            &extras,
         ))
     }
 
@@ -344,22 +401,38 @@ impl AppState {
             });
         }
 
-        let Some(allowlist) = fsm
+        let mut extras = self
+            .extras
+            .lock()
+            .map_err(|_| DomainError::PortError("SessionExtras lock poisoned".to_string()))?;
+
+        if self.input_abort_signal.is_aborted() || fsm.policy_gate().is_panic_flagged() {
+            apply_containment_revert(&mut fsm, AbortReason::PanicHotkey);
+            extras.authorized_hwnd_allowlist = None;
+            extras.last_abort_reason = Some(AbortReason::PanicHotkey);
+            extras.revision = extras.revision.saturating_add(1);
+            return Err(DomainError::ContainmentAbort(AbortReason::PanicHotkey));
+        }
+
+        let now_ms = self.clock.now_ms();
+        let Some(claims_allowlist) = fsm
             .policy_gate()
             .active_claims()
+            .filter(|c| c.expires_at_ms > now_ms)
             .map(|c| c.hwnd_allowlist.clone())
         else {
-            let _ = fsm.apply(FsmEvent::InvalidToken, None);
-            let _ = fsm.apply(
-                FsmEvent::ContainmentCompleted {
-                    revert_to_idle: false,
-                },
-                None,
-            );
+            apply_containment_revert(&mut fsm, AbortReason::InvalidToken);
+            extras.authorized_hwnd_allowlist = None;
+            extras.last_abort_reason = Some(AbortReason::InvalidToken);
+            extras.revision = extras.revision.saturating_add(1);
             return Err(DomainError::ContainmentAbort(AbortReason::InvalidToken));
         };
 
-        self.input_abort_signal.reset();
+        let allowlist = extras
+            .authorized_hwnd_allowlist
+            .clone()
+            .unwrap_or(claims_allowlist);
+
         let mut input = self
             .input_adapter
             .lock()
@@ -371,6 +444,9 @@ impl AppState {
                 let _ = input.abort_and_flush();
                 let reason = abort_reason_from_domain_error(&err);
                 apply_containment_revert(&mut fsm, reason);
+                extras.authorized_hwnd_allowlist = None;
+                extras.last_abort_reason = Some(reason);
+                extras.revision = extras.revision.saturating_add(1);
                 tracing::warn!(
                     session_id = %self.session_id,
                     bulaba_containment_aborts_total = 1u64,
@@ -389,10 +465,25 @@ impl AppState {
                         "click action requires normalized_coords".to_string(),
                     )
                 })?;
+                let token_still_valid = fsm
+                    .policy_gate()
+                    .active_claims()
+                    .is_some_and(|c| c.expires_at_ms > self.clock.now_ms());
+                if !token_still_valid {
+                    let _ = input.abort_and_flush();
+                    apply_containment_revert(&mut fsm, AbortReason::InvalidToken);
+                    extras.authorized_hwnd_allowlist = None;
+                    extras.last_abort_reason = Some(AbortReason::InvalidToken);
+                    extras.revision = extras.revision.saturating_add(1);
+                    return Err(DomainError::ContainmentAbort(AbortReason::InvalidToken));
+                }
                 if let Err(err) = input.send_click(target_hwnd, coords) {
                     let _ = input.abort_and_flush();
                     let reason = abort_reason_from_domain_error(&err);
                     apply_containment_revert(&mut fsm, reason);
+                    extras.authorized_hwnd_allowlist = None;
+                    extras.last_abort_reason = Some(reason);
+                    extras.revision = extras.revision.saturating_add(1);
                     tracing::warn!(
                         session_id = %self.session_id,
                         bulaba_containment_aborts_total = 1u64,
@@ -412,6 +503,15 @@ impl AppState {
                 let mut dispatcher =
                     StatefulBatchDispatcher::new_for_gate(text, fsm.policy_gate())?;
                 loop {
+                    let fg_hwnd = input.foreground_hwnd()?;
+                    if !allowlist.contains(&fg_hwnd) {
+                        let _ = input.abort_and_flush();
+                        apply_containment_revert(&mut fsm, AbortReason::HwndMismatch);
+                        extras.authorized_hwnd_allowlist = None;
+                        extras.last_abort_reason = Some(AbortReason::HwndMismatch);
+                        extras.revision = extras.revision.saturating_add(1);
+                        return Err(DomainError::HwndMismatch { actual: fg_hwnd });
+                    }
                     match dispatcher.dispatch_next(
                         fsm.policy_gate_mut(),
                         &mut *input,
@@ -422,6 +522,9 @@ impl AppState {
                         Err(err) => {
                             let reason = err.abort_reason().unwrap_or(AbortReason::HwndMismatch);
                             apply_containment_revert(&mut fsm, reason);
+                            extras.authorized_hwnd_allowlist = None;
+                            extras.last_abort_reason = Some(reason);
+                            extras.revision = extras.revision.saturating_add(1);
                             tracing::warn!(
                                 session_id = %self.session_id,
                                 bulaba_containment_aborts_total = 1u64,
@@ -436,10 +539,12 @@ impl AppState {
             }
         }
 
+        extras.revision = extras.revision.saturating_add(1);
         Ok(snapshot_from_fsm(
             &self.session_id,
             &fsm,
             self.os_input_permission_ready(),
+            &extras,
         ))
     }
 }
@@ -476,10 +581,11 @@ fn snapshot_from_fsm(
     session_id: &str,
     fsm: &SessionFsm,
     os_input_permission_ready: bool,
+    extras: &SessionExtras,
 ) -> SessionStateSnapshot {
     let abort_reason = match fsm.state() {
         FsmState::ContainmentAborting { reason } => Some(reason.as_str().to_string()),
-        _ => None,
+        _ => extras.last_abort_reason.map(|r| r.as_str().to_string()),
     };
     SessionStateSnapshot {
         session_id: session_id.to_string(),
@@ -489,6 +595,7 @@ fn snapshot_from_fsm(
         cloud_consent_granted: fsm.cloud_consent_granted(),
         os_input_permission_ready,
         abort_reason,
+        revision: extras.revision,
     }
 }
 
@@ -526,7 +633,21 @@ fn grant_capture_consent(
             .map_err(|_| "SessionFsm lock poisoned".to_string())?;
         fsm.apply(FsmEvent::GrantCaptureConsent { accepted }, None)
             .map_err(|e| e.to_string())?;
-        snapshot_from_fsm(&state.session_id, &fsm, state.os_input_permission_ready())
+        let mut extras = state
+            .extras
+            .lock()
+            .map_err(|_| "SessionExtras lock poisoned".to_string())?;
+        if !accepted {
+            extras.authorized_hwnd_allowlist = None;
+        }
+        extras.last_abort_reason = None;
+        extras.revision = extras.revision.saturating_add(1);
+        snapshot_from_fsm(
+            &state.session_id,
+            &fsm,
+            state.os_input_permission_ready(),
+            &extras,
+        )
     };
     let _ = app.emit(
         EVENT_FSM_STATE_CHANGED,
@@ -546,7 +667,7 @@ async fn set_ai_mode(
 ) -> Result<SessionStateSnapshot, String> {
     let _mode_guard = state.ai_mode_lock.lock().await;
 
-    let snapshot = {
+    {
         let mut fsm = state
             .fsm
             .lock()
@@ -559,13 +680,31 @@ async fn set_ai_mode(
             None,
         )
         .map_err(|e| e.to_string())?;
-        snapshot_from_fsm(&state.session_id, &fsm, state.os_input_permission_ready())
-    };
+    }
 
     {
         let mut router = state.ai_router.write().await;
         router.set_cloud_consent(mode == AiMode::Cloud && consent_confirmed);
     }
+
+    let snapshot = {
+        let fsm = state
+            .fsm
+            .lock()
+            .map_err(|_| "SessionFsm lock poisoned".to_string())?;
+        let mut extras = state
+            .extras
+            .lock()
+            .map_err(|_| "SessionExtras lock poisoned".to_string())?;
+        extras.last_abort_reason = None;
+        extras.revision = extras.revision.saturating_add(1);
+        snapshot_from_fsm(
+            &state.session_id,
+            &fsm,
+            state.os_input_permission_ready(),
+            &extras,
+        )
+    };
 
     let _ = app.emit(
         EVENT_FSM_STATE_CHANGED,
@@ -629,6 +768,10 @@ async fn trigger_capture(
             .fsm
             .lock()
             .map_err(|_| "SessionFsm lock poisoned".to_string())?;
+        let mut extras = state
+            .extras
+            .lock()
+            .map_err(|_| "SessionExtras lock poisoned".to_string())?;
         match infer_res {
             Ok(suggestion) => {
                 fsm.apply(
@@ -638,8 +781,15 @@ async fn trigger_capture(
                     None,
                 )
                 .map_err(|e| e.to_string())?;
+                extras.last_abort_reason = None;
+                extras.revision = extras.revision.saturating_add(1);
                 (
-                    snapshot_from_fsm(&state.session_id, &fsm, state.os_input_permission_ready()),
+                    snapshot_from_fsm(
+                        &state.session_id,
+                        &fsm,
+                        state.os_input_permission_ready(),
+                        &extras,
+                    ),
                     Some(suggestion),
                 )
             }
@@ -652,8 +802,16 @@ async fn trigger_capture(
                     None,
                 );
                 state.purge_ephemeral_media();
+                extras.authorized_hwnd_allowlist = None;
+                extras.last_abort_reason = Some(AbortReason::SchemaFail);
+                extras.revision = extras.revision.saturating_add(1);
                 (
-                    snapshot_from_fsm(&state.session_id, &fsm, state.os_input_permission_ready()),
+                    snapshot_from_fsm(
+                        &state.session_id,
+                        &fsm,
+                        state.os_input_permission_ready(),
+                        &extras,
+                    ),
                     None,
                 )
             }
@@ -870,9 +1028,13 @@ pub fn run() {
                     }
                 },
             ) {
+                panic_state.set_panic_hotkey_registered(true);
                 app.manage(listener);
             } else {
-                tracing::warn!("global Ctrl+Shift+Escape panic listener unavailable");
+                panic_state.set_panic_hotkey_registered(false);
+                tracing::warn!(
+                    "global Ctrl+Shift+Escape panic listener unavailable; Presenting.Auto disabled"
+                );
             }
 
             #[cfg(windows)]
@@ -969,7 +1131,7 @@ mod tests {
         let panic_res = state.execute_panic_abort().expect("panic abort");
         assert!(panic_res.buffers_purged);
         assert!(panic_res.panic_abort_latency_ms < 50);
-        assert_eq!(panic_res.snapshot.state, "Presenting.Manual");
+        assert_eq!(panic_res.snapshot.state, "Idle");
 
         let media = state.media.lock().expect("media lock");
         assert!(media.video_ring.is_empty());

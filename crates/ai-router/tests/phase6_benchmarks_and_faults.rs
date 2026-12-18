@@ -253,7 +253,7 @@ fn percentile_ms(samples: &[Duration], pct: usize) -> f64 {
 
 fn build_streaming_router(local_url: &str, cloud_url: &str, cloud_consent: bool) -> AiRouter {
     let creds = Arc::new(InMemoryCredentialProvider::new());
-    creds.insert("bulaba/cloud/openai_api_key", "sk-phase6-bench-secret-key");
+    creds.insert("bulaba.cloud.openai", "sk-phase6-bench-secret-key");
 
     let cfg = AiRouterConfig {
         local: LocalProviderConfig {

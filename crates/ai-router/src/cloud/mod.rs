@@ -180,7 +180,26 @@ impl CloudClient {
         })
     }
 
-    /// Invokes Cloud `POST /v1/chat/completions` after verifying explicit consent and Keychain secret.
+    fn chat_completions_path(&self) -> &'static str {
+        match self.config.provider {
+            CloudProviderKind::Gemini => {
+                if self
+                    .config
+                    .base_url
+                    .trim_end_matches('/')
+                    .ends_with("/v1beta/openai")
+                {
+                    "/chat/completions"
+                } else {
+                    "/v1beta/openai/chat/completions"
+                }
+            }
+            _ => "/v1/chat/completions",
+        }
+    }
+
+    /// Invokes Cloud chat completions (`/v1/chat/completions`, or `/v1beta/openai/chat/completions`
+    /// for Gemini) after verifying explicit consent and Keychain secret.
     pub async fn chat_completions(
         &self,
         consent_confirmed: bool,
@@ -210,7 +229,7 @@ impl CloudClient {
                 ))
             })?;
 
-        let url = self.endpoint("/v1/chat/completions")?;
+        let url = self.endpoint(self.chat_completions_path())?;
         let is_streaming = request.stream.unwrap_or(false);
 
         tracing::info!(

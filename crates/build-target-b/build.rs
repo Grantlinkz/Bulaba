@@ -15,14 +15,37 @@ fn main() {
         .join("assets")
         .join("main.js");
 
-    println!("cargo:rerun-if-changed=../../ui/package.json");
-    println!("cargo:rerun-if-changed=../../ui/scripts/build.mjs");
-    println!("cargo:rerun-if-changed=../../ui/target-b-companion/index.html");
-    println!("cargo:rerun-if-changed=../../ui/target-b-companion/src/main.ts");
-    println!("cargo:rerun-if-changed=../../ui/target-b-companion/src/companionController.ts");
-    println!("cargo:rerun-if-changed=../../ui/target-b-companion/src/ipc.ts");
+    let tracked_inputs = [
+        "../../ui/package.json",
+        "../../ui/package-lock.json",
+        "../../ui/scripts/build.mjs",
+        "../../ui/shared/src/components.ts",
+        "../../ui/shared/src/logger.ts",
+        "../../ui/shared/src/types.ts",
+        "../../ui/target-b-companion/index.html",
+        "../../ui/target-b-companion/src/main.ts",
+        "../../ui/target-b-companion/src/companionController.ts",
+        "../../ui/target-b-companion/src/ipc.ts",
+    ];
+    for input in &tracked_inputs {
+        println!("cargo:rerun-if-changed={input}");
+    }
 
-    if !dist_index.exists() || !dist_js.exists() {
+    let oldest_dist_mtime = [dist_index.metadata().and_then(|m| m.modified()).ok(), dist_js.metadata().and_then(|m| m.modified()).ok()]
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .and_then(|mtimes| mtimes.into_iter().min());
+
+    let inputs_newer = oldest_dist_mtime.is_some_and(|dist_mtime| {
+        tracked_inputs.iter().any(|rel| {
+            let path = manifest_dir.join(rel);
+            path.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime > dist_mtime)
+        })
+    });
+
+    if !dist_index.exists() || !dist_js.exists() || inputs_newer {
         let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
         if !ui_dir.join("node_modules").exists() {
             let install_status = Command::new(npm_bin)

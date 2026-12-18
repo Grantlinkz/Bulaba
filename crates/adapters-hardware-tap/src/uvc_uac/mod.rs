@@ -202,7 +202,7 @@ impl<B: UvcFrameBackend> HardwareTapScreenAdapter<B> {
     ) -> Result<bool, DomainError> {
         let frame = self.capture_frame(now_ms)?;
         let evicted = ring.push(frame);
-        Ok(evicted.is_some())
+        Ok(evicted)
     }
 }
 
@@ -301,7 +301,7 @@ impl<B: UacAudioBackend> HardwareTapAudioAdapter<B> {
             return Ok(false);
         }
         let gap = fifo.push_samples(now_ms, &samples);
-        Ok(gap.is_some())
+        Ok(gap.gap_marker.is_some())
     }
 }
 
