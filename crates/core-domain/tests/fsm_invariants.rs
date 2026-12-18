@@ -385,7 +385,8 @@ mod target_a_auto_tests {
 
         // 30 chars -> chunk 1 (25 chars), chunk 2 (5 chars)
         let payload = "abcdefghijklmnopqrstuvwxyz1234";
-        let mut dispatcher = StatefulBatchDispatcher::new_for_gate(payload, fsm.policy_gate()).unwrap();
+        let mut dispatcher =
+            StatefulBatchDispatcher::new_for_gate(payload, fsm.policy_gate()).unwrap();
         let mut input = FakeInputPort {
             foreground_sequence: vec![0x1111, 0x9999],
             idx: 0,

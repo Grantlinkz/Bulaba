@@ -321,7 +321,7 @@ async fn healthz_ready_and_local_completion_contract() {
         ..AiRouterConfig::default()
     };
 
-    let router = AiRouter::new(config, Arc::new(NullCredentialProvider)).expect("router init");
+    let mut router = AiRouter::new(config, Arc::new(NullCredentialProvider)).expect("router init");
     let health = router.healthz().await.expect("healthz");
     assert_eq!(health.status, "ok");
 

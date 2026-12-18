@@ -186,9 +186,8 @@ impl AudioFifoBuffer {
             if self.gap_markers.len() >= MAX_PENDING_GAP_MARKERS {
                 if let Some(last) = self.gap_markers.back_mut() {
                     last.timestamp_ms = marker.timestamp_ms;
-                    last.dropped_samples = last
-                        .dropped_samples
-                        .saturating_add(marker.dropped_samples);
+                    last.dropped_samples =
+                        last.dropped_samples.saturating_add(marker.dropped_samples);
                 }
             } else {
                 self.gap_markers.push_back(marker);

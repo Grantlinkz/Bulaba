@@ -219,8 +219,8 @@ pub fn validate_preflight_target(
 /// in-progress `25–65 ms` inter-keystroke jitter wait in `< 1 ms`.
 #[derive(Debug, Clone)]
 pub struct InterruptibleAbortSignal {
-    aborted: Arc<AtomicBool>,
-    abort_epoch: Arc<AtomicU64>,
+    /// Bit 0: aborted flag; bits 1..64: monotonic panic epoch.
+    state: Arc<AtomicU64>,
     notify: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -235,8 +235,7 @@ impl InterruptibleAbortSignal {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            aborted: Arc::new(AtomicBool::new(false)),
-            abort_epoch: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(AtomicU64::new(0)),
             notify: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
@@ -244,13 +243,16 @@ impl InterruptibleAbortSignal {
     /// Returns the current monotonic panic epoch.
     #[must_use]
     pub fn epoch(&self) -> u64 {
-        self.abort_epoch.load(Ordering::SeqCst)
+        self.state.load(Ordering::SeqCst) >> 1
     }
 
     /// Triggers abort immediately and wakes all waiting threads.
     pub fn trigger_abort(&self) {
-        self.abort_epoch.fetch_add(1, Ordering::SeqCst);
-        self.aborted.store(true, Ordering::SeqCst);
+        let _ = self
+            .state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                Some((((s >> 1).wrapping_add(1)) << 1) | 1)
+            });
         if let Ok(mut guard) = self.notify.0.lock() {
             *guard = true;
             self.notify.1.notify_all();
@@ -259,8 +261,10 @@ impl InterruptibleAbortSignal {
 
     /// Clears the abort flag for a fresh `Presenting.Auto` batch.
     pub fn reset(&self) {
-        self.aborted.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.notify.0.lock() {
+            let _ = self
+                .state
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(s & !1));
             *guard = false;
         }
     }
@@ -269,12 +273,19 @@ impl InterruptibleAbortSignal {
     #[must_use]
     pub fn reset_if_epoch(&self, expected_epoch: u64) -> bool {
         if let Ok(mut guard) = self.notify.0.lock() {
-            if self.abort_epoch.load(Ordering::SeqCst) != expected_epoch {
-                return false;
+            let res = self
+                .state
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                    if (s >> 1) == expected_epoch {
+                        Some(s & !1)
+                    } else {
+                        None
+                    }
+                });
+            if res.is_ok() {
+                *guard = false;
+                return true;
             }
-            self.aborted.store(false, Ordering::SeqCst);
-            *guard = false;
-            return true;
         }
         false
     }
@@ -282,7 +293,7 @@ impl InterruptibleAbortSignal {
     /// Returns `true` if abort has been triggered.
     #[must_use]
     pub fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::SeqCst)
+        (self.state.load(Ordering::SeqCst) & 1) != 0
     }
 
     /// Sleeps up to `duration`, returning `true` immediately if aborted.

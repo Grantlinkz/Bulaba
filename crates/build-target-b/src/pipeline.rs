@@ -16,7 +16,7 @@ use core_domain::buffers::{
 };
 use core_domain::clock::{AvAligner, AvSyncStatus, MonotonicClock};
 use core_domain::fsm::{FsmEvent, FsmState, SessionFsm};
-use core_domain::ports::{AiMode, AssistantSuggestion, AudioPort, InferenceRequest, ScreenPort};
+use core_domain::ports::{AssistantSuggestion, AudioPort, InferenceRequest, ScreenPort};
 use core_domain::router::{Modality, Persona, PromptRouter};
 use core_domain::DomainError;
 use serde::{Deserialize, Serialize};
@@ -187,10 +187,7 @@ pub fn ingest_hardware_tap_step<U: UvcFrameBackend, A: UacAudioBackend>(
     media: &mut MediaPipelineState,
     now_ms: u64,
 ) -> (MediaIngestOutcome, HardwareTapReport) {
-    let (frame, screen_poll_err) = match screen.capture_frame(now_ms) {
-        Ok(frame) => (Some(frame), false),
-        Err(_) => (None, true),
-    };
+    let frame = screen.capture_frame(now_ms).ok();
     let (pcm, audio_read_ok) = match audio.read_pcm_samples(now_ms) {
         Ok(samples) => (samples, true),
         Err(_) => (Vec::new(), false),
@@ -199,11 +196,7 @@ pub fn ingest_hardware_tap_step<U: UvcFrameBackend, A: UacAudioBackend>(
     let outcome = ingest_media_step(media, frame, &pcm, now_ms);
     let uvc_present = screen.device_present();
     let uac_present = audio_read_ok && audio.device_present();
-    let video_status = if screen_poll_err {
-        HardwareTapStatus::SignalDegraded
-    } else {
-        screen.status()
-    };
+    let video_status = screen.status();
     let status = compute_tap_status(video_status, uac_present);
 
     let report = HardwareTapReport {

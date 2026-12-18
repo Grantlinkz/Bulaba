@@ -652,7 +652,8 @@ mod tests {
         }
         {
             let mut media = state.media.lock().unwrap();
-            let mut uvc = HardwareTapScreenAdapter::new(SyntheticUvcBackend::healthy(1280, 720, 90));
+            let mut uvc =
+                HardwareTapScreenAdapter::new(SyntheticUvcBackend::healthy(1280, 720, 90));
             let frame = uvc.capture_frame(100).unwrap();
             media.video_ring.push(frame);
             media.audio_fifo.push_samples(100, &[500; 320]);

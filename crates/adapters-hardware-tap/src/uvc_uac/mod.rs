@@ -218,12 +218,22 @@ impl<B: UvcFrameBackend> ScreenPort for HardwareTapScreenAdapter<B> {
             ));
         }
 
-        let Some(raw) = self.backend.poll_uvc_frame(now_ms)? else {
-            self.status = HardwareTapStatus::NoSignal;
-            self.consecutive_degraded_frames = self.consecutive_degraded_frames.saturating_add(1);
-            return Err(DomainError::PortError(
-                "UVC hardware tap returned no HDMI signal".to_string(),
-            ));
+        let raw = match self.backend.poll_uvc_frame(now_ms) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                self.status = HardwareTapStatus::NoSignal;
+                self.consecutive_degraded_frames =
+                    self.consecutive_degraded_frames.saturating_add(1);
+                return Err(DomainError::PortError(
+                    "UVC hardware tap returned no HDMI signal".to_string(),
+                ));
+            }
+            Err(err) => {
+                self.status = HardwareTapStatus::SignalDegraded;
+                self.consecutive_degraded_frames =
+                    self.consecutive_degraded_frames.saturating_add(1);
+                return Err(err);
+            }
         };
 
         if !raw.signal_present || raw.width == 0 || raw.height == 0 || raw.data.is_empty() {

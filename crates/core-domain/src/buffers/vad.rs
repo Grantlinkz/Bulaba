@@ -280,7 +280,13 @@ mod tests {
     fn synthetic_speech_frame(len: usize, amplitude: i16) -> Vec<i16> {
         // ~500 Hz square-ish wave at 16 kHz -> period 32 samples -> ZCR = 2/32 = 0.0625
         (0..len)
-            .map(|i| if (i / 16) % 2 == 0 { amplitude } else { -amplitude })
+            .map(|i| {
+                if (i / 16) % 2 == 0 {
+                    amplitude
+                } else {
+                    -amplitude
+                }
+            })
             .collect()
     }
 

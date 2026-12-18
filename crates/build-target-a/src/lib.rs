@@ -1015,10 +1015,11 @@ pub fn run() {
         .manage(app_state)
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            let callback_state = Arc::clone(&panic_state);
             if let Ok(listener) = PanicHotkeyListener::start(
                 panic_state.input_abort_signal.clone(),
                 move || {
-                    if let Ok(res) = panic_state.execute_panic_abort() {
+                    if let Ok(res) = callback_state.execute_panic_abort() {
                         let _ = app_handle.emit(
                             EVENT_FSM_STATE_CHANGED,
                             FsmStateChangedEvent {

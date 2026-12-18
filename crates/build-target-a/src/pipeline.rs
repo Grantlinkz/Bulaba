@@ -181,7 +181,7 @@ pub fn pcm_i16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
 /// Executes a gated VAD-to-FSM-to-AI inference cycle without holding `SessionFsm` locks across `.await`.
 pub async fn run_vad_inference_cycle(
     fsm_lock: &Mutex<SessionFsm>,
-    _media_lock: &Mutex<MediaPipelineState>,
+    media_lock: &Mutex<MediaPipelineState>,
     ai_router: &Arc<RwLock<AiRouter>>,
     clock: &StdMonotonicClock,
     session_id: &str,

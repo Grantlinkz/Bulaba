@@ -381,15 +381,12 @@ impl SessionFsm {
             return Ok(self.state);
         };
 
-        match self
-            .policy_gate
-            .validate_and_activate_token_for_session(
-                token_verifier,
-                raw_token,
-                &self.session_id,
-                now_ms,
-            )
-        {
+        match self.policy_gate.validate_and_activate_token_for_session(
+            token_verifier,
+            raw_token,
+            &self.session_id,
+            now_ms,
+        ) {
             Ok(_) => {
                 self.state = FsmState::Presenting(PresentingMode::Auto);
                 tracing::info!(
