@@ -94,14 +94,15 @@ pub fn decode_credential_blob_with_encoding(
             Ok(utf8.to_string())
         }
         CredentialBlobEncoding::Utf16Le => {
-            if bytes.len() % 2 != 0 {
+            if !bytes.len().is_multiple_of(2) {
                 return Err(DomainError::PortError(
                     "UTF-16LE credential blob has odd byte length".to_string(),
                 ));
             }
-            let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            let (chunks, _) = bytes.as_chunks::<2>();
+            let units: Vec<u16> = chunks
+                .iter()
+                .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
                 .collect();
             let decoded = String::from_utf16(&units).map_err(|_| {
                 DomainError::PortError("invalid UTF-16 credential blob".to_string())

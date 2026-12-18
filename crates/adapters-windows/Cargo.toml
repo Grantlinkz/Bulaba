@@ -8,7 +8,7 @@ description = "Windows-only adapters (Win32 WS_EX_NOACTIVATE + WebView2 click-th
 
 [dependencies]
 ai-router = { path = "../ai-router" }
-core-domain = { path = "../core-domain" }
+core-domain = { path = "../core-domain", features = ["profile-a-auto-capable"] }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

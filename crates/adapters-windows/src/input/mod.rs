@@ -252,7 +252,7 @@ impl InterruptibleAbortSignal {
     pub fn trigger_abort(&self) {
         let _ = self
             .state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                 Some((((s >> 1).wrapping_add(1)) << 1) | 1)
             });
         if let Ok(mut guard) = self.notify.0.lock() {
@@ -266,7 +266,7 @@ impl InterruptibleAbortSignal {
         if let Ok(mut guard) = self.notify.0.lock() {
             let _ = self
                 .state
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(s & !1));
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |s| Some(s & !1));
             *guard = false;
         }
     }
@@ -277,7 +277,7 @@ impl InterruptibleAbortSignal {
         if let Ok(mut guard) = self.notify.0.lock() {
             let res = self
                 .state
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                     if (s >> 1) == expected_epoch {
                         Some(s & !1)
                     } else {
@@ -634,7 +634,7 @@ mod win32 {
     use std::thread;
 
     use core_domain::DomainError;
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM};
     use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -1041,8 +1041,7 @@ mod win32 {
         join_handle: Option<thread::JoinHandle<()>>,
     ) {
         if thread_id != 0 {
-            let _ =
-                unsafe { PostThreadMessageW(thread_id, WM_QUIT, Default::default(), LPARAM(0)) };
+            let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
         if let Some(handle) = join_handle {
             let _ = handle.join();

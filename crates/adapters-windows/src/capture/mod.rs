@@ -264,8 +264,6 @@ pub mod win32 {
         COINIT_MULTITHREADED,
     };
 
-    use super::{resample_f32_to_16khz_mono_i16, resample_i16_to_16khz_mono_i16};
-
     struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
 
     impl Drop for FrameReleaseGuard<'_> {
