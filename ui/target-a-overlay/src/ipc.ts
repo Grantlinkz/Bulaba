@@ -1,5 +1,7 @@
 import type {
   AiMode,
+  AssistantSuggestion,
+  FsmStateChangedEvent,
   InteractiveRect,
   IssuedCapabilityToken,
   PanicAbortResult,
@@ -10,10 +12,16 @@ import type {
 
 export interface IpcTransport {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  listen?<T>(event: string, handler: (payload: T) => void): Promise<() => void>;
+}
+
+interface TauriEventEnvelope<T> {
+  payload: T;
 }
 
 interface TauriInternals {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  transformCallback?: <T>(callback: (response: T) => void, once?: boolean) => number;
 }
 
 export function createTauriTransport(): IpcTransport {
@@ -25,6 +33,24 @@ export function createTauriTransport(): IpcTransport {
         throw new Error(`Tauri IPC unavailable for command: ${cmd}`);
       }
       return fn<T>(cmd, args);
+    },
+    async listen<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
+      const win = globalThis as unknown as { __TAURI_INTERNALS__?: TauriInternals };
+      const internals = win.__TAURI_INTERNALS__;
+      if (!internals?.invoke || !internals.transformCallback) {
+        return () => {};
+      }
+      const callbackId = internals.transformCallback<TauriEventEnvelope<T>>((ev) => {
+        handler(ev.payload);
+      });
+      const eventId = await internals.invoke<number>("plugin:event|listen", {
+        event,
+        target: { kind: "Any" },
+        handler: callbackId,
+      });
+      return () => {
+        void internals.invoke?.("plugin:event|unlisten", { event, eventId });
+      };
     },
   };
 }
@@ -89,5 +115,19 @@ export class TargetAIpcClient {
 
   executeAutoAction(action: ProposedAction): Promise<SessionStateSnapshot> {
     return this.transport.invoke<SessionStateSnapshot>("execute_auto_action", { action });
+  }
+
+  onFsmStateChanged(handler: (event: FsmStateChangedEvent) => void): Promise<() => void> {
+    if (!this.transport.listen) {
+      return Promise.resolve(() => {});
+    }
+    return this.transport.listen<FsmStateChangedEvent>("fsm://state-changed", handler);
+  }
+
+  onAiSuggestionReady(handler: (suggestion: AssistantSuggestion) => void): Promise<() => void> {
+    if (!this.transport.listen) {
+      return Promise.resolve(() => {});
+    }
+    return this.transport.listen<AssistantSuggestion>("ai://suggestion-ready", handler);
   }
 }

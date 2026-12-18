@@ -7,7 +7,8 @@ function bootstrap(): void {
     return;
   }
 
-  const controller = new OverlayAppController(new TargetAIpcClient());
+  const ipc = new TargetAIpcClient();
+  const controller = new OverlayAppController(ipc);
 
   const redraw = (): void => {
     root.innerHTML = controller.render();
@@ -70,17 +71,26 @@ function bootstrap(): void {
     }
   });
 
-  void controller
-    .refreshState()
-    .then(async (snap) => {
-      if (snap.os_input_permission_ready) {
-        await controller.refreshTargetWindows();
-      }
-      redraw();
-    })
-    .catch(() => {
+  const init = async (): Promise<void> => {
+    await ipc.onFsmStateChanged((event) => {
+      controller.onStateChanged(event);
       redraw();
     });
+    await ipc.onAiSuggestionReady((suggestion) => {
+      controller.onSuggestionReady(suggestion);
+      redraw();
+    });
+
+    const snap = await controller.refreshState();
+    if (snap.os_input_permission_ready) {
+      await controller.refreshTargetWindows();
+    }
+    redraw();
+  };
+
+  void init().catch(() => {
+    redraw();
+  });
 }
 
 bootstrap();

@@ -33,6 +33,7 @@ export interface SessionStateSnapshot {
   cloud_consent_granted: boolean;
   os_input_permission_ready: boolean;
   abort_reason: string | null;
+  revision?: number;
 }
 
 export interface FsmStateChangedEvent {

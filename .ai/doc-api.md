@@ -79,7 +79,7 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 ## 4. Tauri v2 IPC Commands & Events
 
 ### Target A (`build-target-a`) & Shared Commands
-- `get_session_state` $\rightarrow$ Returns `SessionStateSnapshot` (`session_id`, `state`, `ai_mode`, `capture_consent_granted`, `cloud_consent_granted`, `os_input_permission_ready`, `abort_reason`).
+- `get_session_state` $\rightarrow$ Returns `SessionStateSnapshot` (`session_id`, `state`, `ai_mode`, `capture_consent_granted`, `cloud_consent_granted`, `os_input_permission_ready`, `abort_reason`, `revision`).
 - `grant_capture_consent(accepted)` $\rightarrow$ Records explicit first-run operator consent for audio/screen capture (required for all-party recording compliance before leaving `Idle`; revoking purges ephemeral media buffers).
 - `set_ai_mode(mode, consent_confirmed)` $\rightarrow$ Switches between `Local` (default) and `Cloud` (requires explicit opt-in + OS Keychain credential).
 - `trigger_capture()` $\rightarrow$ Hotkey-triggered capture-to-inference flow.

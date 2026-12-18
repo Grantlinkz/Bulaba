@@ -66,6 +66,8 @@ Important variables include:
 
 > [!IMPORTANT]
 > Never store Cloud API keys or `capability_signing_key` in `.env`. Provision them in Windows Credential Manager / OS Keychain under `BULABA_CREDENTIAL_PREFIX` (default `Bulaba/`).
+>
+> **Credential Encoding & Migration:** `adapters-windows` decodes Windows Credential Manager `CredentialBlob` values as UTF-16LE by default (matching the Windows Credential Manager UI). Programmatic UTF-8 blobs must carry an explicit `utf8:` prefix (or UTF-8 BOM `0xEF 0xBB 0xBF`). Before upgrading from older builds that accepted unmarked UTF-8 blobs, reprovision any existing unmarked UTF-8 entries in Windows Credential Manager as UTF-16LE or prefix them with `utf8:`.
 
 ---
 

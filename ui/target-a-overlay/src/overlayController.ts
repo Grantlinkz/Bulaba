@@ -9,6 +9,7 @@ import type {
   AiMode,
   AssistantSuggestion,
   AvSyncStatusEvent,
+  FsmStateChangedEvent,
   InteractiveRect,
   ProposedAction,
   SessionStateSnapshot,
@@ -70,6 +71,7 @@ export function renderOverlayHtml(
   avSync: AvSyncStatusEvent | null,
   targetWindows: TargetWindowInfo[] = [],
   selectedHwnd: number | null = null,
+  authorizedHwnd: number | null = null,
 ): string {
   const autoReady = snapshot.os_input_permission_ready && selectedHwnd !== null;
   const autoDisabled = !autoReady ? "disabled" : "";
@@ -96,6 +98,11 @@ export function renderOverlayHtml(
     })
     .join("");
 
+  const authorizedLine =
+    snapshot.state === "Presenting.Auto" && authorizedHwnd !== null
+      ? `<div data-role="authorized-target">Authorized Target: HWND ${authorizedHwnd}</div>`
+      : "";
+
   const allowlistPicker = snapshot.os_input_permission_ready
     ? `<section class="interactive-panel" data-interactive="true" data-role="hwnd-allowlist">
         <label>Target HWND:
@@ -105,6 +112,7 @@ export function renderOverlayHtml(
           </select>
         </label>
         <button type="button" data-action="refresh-windows">Refresh</button>
+        ${authorizedLine}
       </section>`
     : "";
 
@@ -146,11 +154,28 @@ export class OverlayAppController {
   private avSync: AvSyncStatusEvent | null = null;
   private targetWindows: TargetWindowInfo[] = [];
   private selectedHwnd: number | null = null;
+  private authorizedHwnd: number | null = null;
+  private pendingAutoHwnd: number | null = null;
   private readonly ipc: TargetAIpcClient;
   readonly logger = new StructuredLogger();
 
   constructor(ipc: TargetAIpcClient) {
     this.ipc = ipc;
+  }
+
+  private applySnapshot(next: SessionStateSnapshot): SessionStateSnapshot {
+    if (
+      typeof next.revision === "number" &&
+      typeof this.snapshot.revision === "number" &&
+      next.revision < this.snapshot.revision
+    ) {
+      return this.snapshot;
+    }
+    this.snapshot = next;
+    if (next.state !== "Presenting.Auto") {
+      this.authorizedHwnd = null;
+    }
+    return this.snapshot;
   }
 
   getState(): SessionStateSnapshot {
@@ -165,13 +190,20 @@ export class OverlayAppController {
     return this.selectedHwnd;
   }
 
+  getAuthorizedHwnd(): number | null {
+    return this.authorizedHwnd;
+  }
+
   selectTargetHwnd(hwnd: number | null): void {
+    if (this.pendingAutoHwnd !== null && hwnd !== this.pendingAutoHwnd) {
+      this.pendingAutoHwnd = null;
+    }
     this.selectedHwnd = hwnd;
   }
 
   async refreshState(): Promise<SessionStateSnapshot> {
-    this.snapshot = await this.ipc.getSessionState();
-    return this.snapshot;
+    const next = await this.ipc.getSessionState();
+    return this.applySnapshot(next);
   }
 
   async refreshTargetWindows(): Promise<TargetWindowInfo[]> {
@@ -180,7 +212,7 @@ export class OverlayAppController {
       this.selectedHwnd !== null &&
       !this.targetWindows.some((w) => w.hwnd === this.selectedHwnd)
     ) {
-      this.selectedHwnd = null;
+      this.selectTargetHwnd(null);
     }
     return this.targetWindows;
   }
@@ -192,46 +224,62 @@ export class OverlayAppController {
     if (this.selectedHwnd === null) {
       throw new Error("Target HWND must be selected before enabling Presenting.Auto");
     }
-    const allowlist = [this.selectedHwnd];
+    const targetHwnd = this.selectedHwnd;
+    this.pendingAutoHwnd = targetHwnd;
+    const allowlist = [targetHwnd];
     const issued = await this.ipc.issueCapabilityToken(allowlist);
-    this.snapshot = await this.ipc.enableAutoMode(issued.capability_token, allowlist);
+    if (this.pendingAutoHwnd !== targetHwnd || this.selectedHwnd !== targetHwnd) {
+      this.pendingAutoHwnd = null;
+      throw new Error("Target HWND selection changed while enabling Presenting.Auto");
+    }
+    const next = await this.ipc.enableAutoMode(issued.capability_token, allowlist);
+    this.pendingAutoHwnd = null;
+    const applied = this.applySnapshot(next);
+    if (applied.state === "Presenting.Auto") {
+      this.authorizedHwnd = targetHwnd;
+    }
     this.logger.log("info", "auto_mode_enabled", {
       allowlist_len: allowlist.length,
       expires_at_ms: issued.expires_at_ms,
     });
-    return this.snapshot;
+    return applied;
   }
 
   async executeAutoAction(action: ProposedAction): Promise<SessionStateSnapshot> {
-    this.snapshot = await this.ipc.executeAutoAction(action);
-    return this.snapshot;
+    const next = await this.ipc.executeAutoAction(action);
+    return this.applySnapshot(next);
   }
 
   async setConsent(accepted: boolean): Promise<SessionStateSnapshot> {
-    this.snapshot = await this.ipc.grantCaptureConsent(accepted);
+    const next = await this.ipc.grantCaptureConsent(accepted);
     this.logger.log("info", "capture_consent_updated", { accepted });
-    return this.snapshot;
+    return this.applySnapshot(next);
   }
 
   async switchAiMode(mode: AiMode, consentConfirmed: boolean): Promise<SessionStateSnapshot> {
-    this.snapshot = await this.ipc.setAiMode(mode, consentConfirmed);
+    const next = await this.ipc.setAiMode(mode, consentConfirmed);
     this.logger.log("info", "ai_mode_updated", { mode });
-    return this.snapshot;
+    return this.applySnapshot(next);
   }
 
   async triggerCapture(): Promise<SessionStateSnapshot> {
-    this.snapshot = await this.ipc.triggerCapture();
-    return this.snapshot;
+    const next = await this.ipc.triggerCapture();
+    return this.applySnapshot(next);
   }
 
   async panicAbort(): Promise<SessionStateSnapshot> {
+    this.pendingAutoHwnd = null;
     const res = await this.ipc.panicAbort();
-    this.snapshot = res.snapshot;
+    const applied = this.applySnapshot(res.snapshot);
     this.logger.log("warn", "panic_abort_invoked", {
       latency_ms: res.panic_abort_latency_ms,
       buffers_purged: res.buffers_purged,
     });
-    return this.snapshot;
+    return applied;
+  }
+
+  onStateChanged(event: FsmStateChangedEvent): void {
+    this.applySnapshot(event.snapshot);
   }
 
   onSuggestionReady(suggestion: AssistantSuggestion): void {
@@ -259,6 +307,7 @@ export class OverlayAppController {
       this.avSync,
       this.targetWindows,
       this.selectedHwnd,
+      this.authorizedHwnd,
     );
   }
 }
