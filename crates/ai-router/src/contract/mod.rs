@@ -215,7 +215,10 @@ pub struct ProviderChatCompletionResponse {
 impl ProviderChatCompletionResponse {
     /// Maps a provider response envelope into the strict [`ChatCompletionResponse`] contract,
     /// populating `trace_id` from the router request when omitted by the provider.
-    pub fn into_contract(self, router_trace_id: &str) -> Result<ChatCompletionResponse, DomainError> {
+    pub fn into_contract(
+        self,
+        router_trace_id: &str,
+    ) -> Result<ChatCompletionResponse, DomainError> {
         let choices = self
             .choices
             .into_iter()

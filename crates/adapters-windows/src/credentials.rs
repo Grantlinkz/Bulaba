@@ -82,9 +82,8 @@ pub fn decode_credential_blob_with_encoding(
 
     match encoding {
         CredentialBlobEncoding::Utf8 => {
-            let utf8 = std::str::from_utf8(bytes).map_err(|_| {
-                DomainError::PortError("invalid UTF-8 credential blob".to_string())
-            })?;
+            let utf8 = std::str::from_utf8(bytes)
+                .map_err(|_| DomainError::PortError("invalid UTF-8 credential blob".to_string()))?;
             if utf8.contains('\0') {
                 return Err(DomainError::PortError(
                     "UTF-8 credential blob must not contain interior NULs".to_string(),

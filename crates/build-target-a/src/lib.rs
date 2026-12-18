@@ -107,8 +107,10 @@ impl AppState {
     /// and environment-configured router/credential settings.
     pub fn new(session_id: impl Into<String>) -> Result<Self, DomainError> {
         let session_id = session_id.into();
-        let cred_prefix = ai_router::env::env_string("BULABA_CREDENTIAL_PREFIX")
-            .unwrap_or_else(|| adapters_windows::credentials::DEFAULT_CREDENTIAL_PREFIX.to_string());
+        let cred_prefix =
+            ai_router::env::env_string("BULABA_CREDENTIAL_PREFIX").unwrap_or_else(|| {
+                adapters_windows::credentials::DEFAULT_CREDENTIAL_PREFIX.to_string()
+            });
         let credentials = Arc::new(WindowsCredentialProvider::new(cred_prefix));
         let token_authority = Arc::new(HmacCapabilityAuthority::from_credentials_or_ephemeral(
             credentials.as_ref(),
@@ -1437,8 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn multithreaded_panic_abort_mid_jitter_dispatch_completes_under_50ms_with_zero_leaked_chars()
-    {
+    fn multithreaded_panic_abort_mid_jitter_dispatch_completes_under_50ms_with_zero_leaked_chars() {
         for iter in 0..3 {
             let backend = Arc::new(TestInputBackend::new(8080 + iter, None));
             let router = AiRouter::new(
@@ -1448,7 +1449,8 @@ mod tests {
             .expect("router");
             let auth = Arc::new(HmacCapabilityAuthority::from_test_key([0x88; 32]));
             let signal = InterruptibleAbortSignal::new();
-            let adapter = WindowsInputAdapter::with_backend(backend.clone(), signal.clone(), (25, 65));
+            let adapter =
+                WindowsInputAdapter::with_backend(backend.clone(), signal.clone(), (25, 65));
             let state = Arc::new(
                 AppState::with_components_and_input(
                     format!("auto-panic-sess-{iter}"),

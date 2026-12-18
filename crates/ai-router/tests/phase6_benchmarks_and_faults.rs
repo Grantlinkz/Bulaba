@@ -239,7 +239,11 @@ async fn spawn_reusable_mock_server(
         axum::serve(listener, app).await.expect("serve mock");
     });
 
-    (format!("http://127.0.0.1:{port}"), behavior, captured_bodies)
+    (
+        format!("http://127.0.0.1:{port}"),
+        behavior,
+        captured_bodies,
+    )
 }
 
 fn percentile_ms(samples: &[Duration], pct: usize) -> f64 {
@@ -396,7 +400,8 @@ async fn fault_injection_truncated_sse_429_503_and_schema_failures_fail_closed()
     );
 
     // 2. Truncated SSE stream with `[DONE]` but incomplete JSON must fail closed.
-    *behavior.lock().expect("behavior lock") = BenchMockBehavior::TruncatedSseIncompleteJsonWithDone;
+    *behavior.lock().expect("behavior lock") =
+        BenchMockBehavior::TruncatedSseIncompleteJsonWithDone;
     let err = router
         .infer_async(&make_request(AiMode::Local, Modality::ScreenAndAudio, 2))
         .await
@@ -493,7 +498,10 @@ async fn live_local_ollama_and_whisper_latency_benchmark() {
         .expect("default local router");
     let req = make_request(AiMode::Local, Modality::ScreenAndAudio, 999);
     let t0 = Instant::now();
-    let res = router.infer_async(&req).await.expect("live local inference");
+    let res = router
+        .infer_async(&req)
+        .await
+        .expect("live local inference");
     let elapsed_ms = t0.elapsed().as_millis();
     assert!(!res.talking_points.is_empty());
     assert!(

@@ -31,10 +31,13 @@ fn main() {
         println!("cargo:rerun-if-changed={input}");
     }
 
-    let oldest_dist_mtime = [dist_index.metadata().and_then(|m| m.modified()).ok(), dist_js.metadata().and_then(|m| m.modified()).ok()]
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .and_then(|mtimes| mtimes.into_iter().min());
+    let oldest_dist_mtime = [
+        dist_index.metadata().and_then(|m| m.modified()).ok(),
+        dist_js.metadata().and_then(|m| m.modified()).ok(),
+    ]
+    .into_iter()
+    .collect::<Option<Vec<_>>>()
+    .and_then(|mtimes| mtimes.into_iter().min());
 
     let inputs_newer = oldest_dist_mtime.is_some_and(|dist_mtime| {
         tracked_inputs.iter().any(|rel| {

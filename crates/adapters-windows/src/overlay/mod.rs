@@ -111,10 +111,10 @@ impl OverlayClickThroughController {
         client_y: i32,
         css_to_device_scale: f64,
     ) -> HitTestDecision {
-        let hit_control = self
-            .interactive_rects
-            .iter()
-            .any(|rect| rect.to_physical(css_to_device_scale).contains(client_x, client_y));
+        let hit_control = self.interactive_rects.iter().any(|rect| {
+            rect.to_physical(css_to_device_scale)
+                .contains(client_x, client_y)
+        });
 
         let click_through = !hit_control;
         self.currently_click_through = click_through;
@@ -375,11 +375,7 @@ pub mod win32 {
         }
 
         let dpi = unsafe { GetDpiForWindow(host_hwnd) };
-        let css_to_device_scale = if dpi > 0 {
-            f64::from(dpi) / 96.0
-        } else {
-            1.0
-        };
+        let css_to_device_scale = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
 
         let client_x = screen_pt.x - origin.x;
         let client_y = screen_pt.y - origin.y;

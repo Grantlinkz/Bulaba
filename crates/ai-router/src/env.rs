@@ -152,7 +152,10 @@ pub fn env_bool(key: &str) -> Option<bool> {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
         _ => {
-            tracing::warn!(env_var = key, "invalid boolean environment variable; using default");
+            tracing::warn!(
+                env_var = key,
+                "invalid boolean environment variable; using default"
+            );
             None
         }
     }
@@ -165,7 +168,10 @@ pub fn env_positive_u64(key: &str) -> Option<u64> {
     match raw.parse::<u64>() {
         Ok(val) if val > 0 => Some(val),
         _ => {
-            tracing::warn!(env_var = key, "invalid positive integer environment variable; using default");
+            tracing::warn!(
+                env_var = key,
+                "invalid positive integer environment variable; using default"
+            );
             None
         }
     }
@@ -178,7 +184,10 @@ pub fn env_positive_usize(key: &str) -> Option<usize> {
     match raw.parse::<usize>() {
         Ok(val) if val > 0 => Some(val),
         _ => {
-            tracing::warn!(env_var = key, "invalid positive usize environment variable; using default");
+            tracing::warn!(
+                env_var = key,
+                "invalid positive usize environment variable; using default"
+            );
             None
         }
     }
@@ -208,7 +217,10 @@ INVALID LINE WITHOUT EQUALS
                     "BULABA_LOCAL_BASE_URL".to_string(),
                     "http://127.0.0.1:11435".to_string()
                 ),
-                ("BULABA_LOCAL_CHAT_MODEL".to_string(), "qwen2.5-vl".to_string()),
+                (
+                    "BULABA_LOCAL_CHAT_MODEL".to_string(),
+                    "qwen2.5-vl".to_string()
+                ),
                 ("BULABA_CLOUD_ENABLED".to_string(), "false".to_string()),
                 ("EMPTY_VAL".to_string(), String::new()),
             ]
@@ -235,10 +247,7 @@ INVALID LINE WITHOUT EQUALS
             std::env::var("BULABA_TEST_EXISTING").unwrap(),
             "from_process"
         );
-        assert_eq!(
-            std::env::var("BULABA_TEST_NEW").unwrap(),
-            "from_file_new"
-        );
+        assert_eq!(std::env::var("BULABA_TEST_NEW").unwrap(), "from_file_new");
 
         std::env::remove_var("BULABA_TEST_EXISTING");
         std::env::remove_var("BULABA_TEST_NEW");

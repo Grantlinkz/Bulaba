@@ -81,9 +81,10 @@ impl AppState {
     /// and environment-configured router/credential settings.
     pub fn new(session_id: impl Into<String>) -> Result<Self, DomainError> {
         let session_id = session_id.into();
-        let cred_prefix = ai_router::env::env_string("BULABA_CREDENTIAL_PREFIX").unwrap_or_else(
-            || adapters_hardware_tap::credentials::DEFAULT_CREDENTIAL_PREFIX.to_string(),
-        );
+        let cred_prefix =
+            ai_router::env::env_string("BULABA_CREDENTIAL_PREFIX").unwrap_or_else(|| {
+                adapters_hardware_tap::credentials::DEFAULT_CREDENTIAL_PREFIX.to_string()
+            });
         let credentials = Arc::new(HardwareCredentialProvider::new(cred_prefix));
         let router = AiRouter::new(AiRouterConfig::from_env(), credentials)?;
         Self::with_router(session_id, router)
@@ -234,7 +235,9 @@ pub fn init_structured_logging() {
 }
 
 #[tauri::command]
-fn get_session_state(state: tauri::State<'_, Arc<AppState>>) -> Result<SessionStateSnapshot, String> {
+fn get_session_state(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<SessionStateSnapshot, String> {
     state.snapshot().map_err(|e| e.to_string())
 }
 
@@ -520,12 +523,10 @@ pub fn run() -> Result<(), String> {
 
     let session_id = ai_router::env::env_string("BULABA_SESSION_ID")
         .unwrap_or_else(|| "target-b-session".to_string());
-    let app_state = AppState::new(session_id)
-        .map(Arc::new)
-        .map_err(|err| {
-            tracing::error!(error = %err, "Failed to initialize build-target-b AppState");
-            err.to_string()
-        })?;
+    let app_state = AppState::new(session_id).map(Arc::new).map_err(|err| {
+        tracing::error!(error = %err, "Failed to initialize build-target-b AppState");
+        err.to_string()
+    })?;
 
     let builder = tauri::Builder::default()
         .manage(app_state)

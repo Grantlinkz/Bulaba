@@ -537,7 +537,10 @@ mod tests {
             ("BULABA_LOCAL_REQUEST_TIMEOUT_MS", "2100"),
             ("BULABA_CLOUD_ENABLED", "true"),
             ("BULABA_CLOUD_PROVIDER", "gemini"),
-            ("BULABA_CLOUD_BASE_URL", "https://generativelanguage.googleapis.com"),
+            (
+                "BULABA_CLOUD_BASE_URL",
+                "https://generativelanguage.googleapis.com",
+            ),
             ("BULABA_CLOUD_CHAT_MODEL", "gemini-2.5-flash"),
             ("BULABA_CLOUD_CREDENTIAL_KEY", "bulaba.cloud.gemini"),
             ("BULABA_CLOUD_REQUEST_TIMEOUT_MS", "1100"),

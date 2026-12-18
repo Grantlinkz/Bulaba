@@ -84,9 +84,8 @@ pub fn decode_credential_blob_with_encoding(
 
     match encoding {
         CredentialBlobEncoding::Utf8 => {
-            let utf8 = std::str::from_utf8(bytes).map_err(|_| {
-                DomainError::PortError("invalid UTF-8 credential blob".to_string())
-            })?;
+            let utf8 = std::str::from_utf8(bytes)
+                .map_err(|_| DomainError::PortError("invalid UTF-8 credential blob".to_string()))?;
             if utf8.contains('\0') {
                 return Err(DomainError::PortError(
                     "UTF-8 credential blob must not contain interior NULs".to_string(),
@@ -195,7 +194,10 @@ mod tests {
     #[test]
     fn target_name_applies_prefix_idempotently() {
         let provider = HardwareCredentialProvider::default();
-        assert_eq!(provider.target_name("openai_api_key"), "Bulaba/openai_api_key");
+        assert_eq!(
+            provider.target_name("openai_api_key"),
+            "Bulaba/openai_api_key"
+        );
         assert_eq!(
             provider.target_name("Bulaba/openai_api_key"),
             "Bulaba/openai_api_key"
@@ -222,7 +224,10 @@ mod tests {
 
         // U+4142 in UTF-16LE is [0x42, 0x41], which is also valid NUL-free UTF-8 ("BA").
         let ambiguous_utf16le = [0x42u8, 0x41u8];
-        assert_eq!(decode_credential_blob(&ambiguous_utf16le).unwrap(), "\u{4142}");
+        assert_eq!(
+            decode_credential_blob(&ambiguous_utf16le).unwrap(),
+            "\u{4142}"
+        );
         assert_eq!(decode_credential_blob(&[]).unwrap(), "");
     }
 
