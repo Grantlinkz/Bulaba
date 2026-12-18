@@ -308,7 +308,9 @@ pub mod win32 {
                     None,
                     Some(&mut context),
                 )
-                .map_err(|err| DomainError::PortError(format!("D3D11CreateDevice failed: {err}")))?;
+                .map_err(|err| {
+                    DomainError::PortError(format!("D3D11CreateDevice failed: {err}"))
+                })?;
             }
 
             let device = device.ok_or_else(|| {
@@ -350,9 +352,9 @@ pub mod win32 {
                 let output1: IDXGIOutput1 = output
                     .cast()
                     .map_err(|err| DomainError::PortError(format!("IDXGIOutput1 cast: {err}")))?;
-                output1.DuplicateOutput(device).map_err(|err| {
-                    DomainError::PortError(format!("DuplicateOutput failed: {err}"))
-                })
+                output1
+                    .DuplicateOutput(device)
+                    .map_err(|err| DomainError::PortError(format!("DuplicateOutput failed: {err}")))
             }
         }
 
@@ -395,7 +397,10 @@ pub mod win32 {
         ///
         /// Returns `Ok(None)` on `DXGI_ERROR_WAIT_TIMEOUT` and re-initializes
         /// `IDXGIOutputDuplication` on `DXGI_ERROR_ACCESS_LOST`.
-        pub fn try_capture_frame(&mut self, now_ms: u64) -> Result<Option<VideoFrame>, DomainError> {
+        pub fn try_capture_frame(
+            &mut self,
+            now_ms: u64,
+        ) -> Result<Option<VideoFrame>, DomainError> {
             if self.duplication.is_none() {
                 self.duplication = Some(Self::create_duplication(&self.device, self.output_index)?);
             }
@@ -450,9 +455,7 @@ pub mod win32 {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(|err| {
-                        DomainError::PortError(format!("staging Map failed: {err}"))
-                    })?;
+                    .map_err(|err| DomainError::PortError(format!("staging Map failed: {err}")))?;
 
                 let row_bytes = (src_desc.Width as usize).saturating_mul(4);
                 let total_bytes = row_bytes.saturating_mul(src_desc.Height as usize);
@@ -485,6 +488,10 @@ pub mod win32 {
         }
     }
 
+    // SAFETY: `DxgiScreenAdapter` owns its D3D11/DXGI COM pointers exclusively and
+    // `ScreenPort::capture_frame(&mut self, ...)` requires `&mut self`, so it is safe to move across threads.
+    unsafe impl Send for DxgiScreenAdapter {}
+
     impl ScreenPort for DxgiScreenAdapter {
         fn capture_frame(&mut self, now_ms: u64) -> Result<VideoFrame, DomainError> {
             if let Some(frame) = self.try_capture_frame(now_ms)? {
@@ -514,12 +521,18 @@ pub mod win32 {
         is_float: bool,
         resampler: super::StreamingResampler,
         com_initialized_here: bool,
+        init_thread: std::thread::ThreadId,
     }
+
+    // SAFETY: `WasapiLoopbackAdapter` initializes COM in MTA (`COINIT_MULTITHREADED`) and
+    // `AudioPort::read_pcm_samples(&mut self, ...)` requires `&mut self`; `Drop` only calls
+    // `CoUninitialize` when dropped on `init_thread`.
+    unsafe impl Send for WasapiLoopbackAdapter {}
 
     impl Drop for WasapiLoopbackAdapter {
         fn drop(&mut self) {
-            if self.com_initialized_here {
-                // SAFETY: Matches `CoInitializeEx` success on this thread.
+            if self.com_initialized_here && std::thread::current().id() == self.init_thread {
+                // SAFETY: Matches `CoInitializeEx` success on this same thread.
                 unsafe {
                     CoUninitialize();
                 }
@@ -548,7 +561,9 @@ pub mod win32 {
                         if com_initialized_here {
                             CoUninitialize();
                         }
-                        DomainError::PortError(format!("CoCreateInstance MMDeviceEnumerator: {err}"))
+                        DomainError::PortError(format!(
+                            "CoCreateInstance MMDeviceEnumerator: {err}"
+                        ))
                     })?;
 
                 let device = enumerator
@@ -568,12 +583,13 @@ pub mod win32 {
                         DomainError::PortError(format!("Activate IAudioClient failed: {err}"))
                     })?;
 
-                let mix_fmt_ptr: *mut WAVEFORMATEX = audio_client.GetMixFormat().map_err(|err| {
-                    if com_initialized_here {
-                        CoUninitialize();
-                    }
-                    DomainError::PortError(format!("GetMixFormat failed: {err}"))
-                })?;
+                let mix_fmt_ptr: *mut WAVEFORMATEX =
+                    audio_client.GetMixFormat().map_err(|err| {
+                        if com_initialized_here {
+                            CoUninitialize();
+                        }
+                        DomainError::PortError(format!("GetMixFormat failed: {err}"))
+                    })?;
 
                 // Copy packed fields by value before reading.
                 let channels = (*mix_fmt_ptr).nChannels as usize;
@@ -625,6 +641,7 @@ pub mod win32 {
                     is_float,
                     resampler: super::StreamingResampler::new(sample_rate),
                     com_initialized_here,
+                    init_thread: std::thread::current().id(),
                 })
             }
         }
@@ -650,7 +667,9 @@ pub mod win32 {
 
                     self.capture_client
                         .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
-                        .map_err(|err| DomainError::PortError(format!("GetBuffer failed: {err}")))?;
+                        .map_err(|err| {
+                            DomainError::PortError(format!("GetBuffer failed: {err}"))
+                        })?;
 
                     let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
                     if !is_silent && !data_ptr.is_null() && num_frames > 0 && self.channels > 0 {

@@ -4,7 +4,9 @@
 //! This module is part of `adapters-windows` and MUST NEVER be linked by
 //! `core-domain` or `build-target-b`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
