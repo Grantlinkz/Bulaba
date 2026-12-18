@@ -191,9 +191,18 @@ jobs:
           CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
           CONTRACT_TOUCHED=$(echo "$CHANGED" | grep -E '^(crates/(core-domain|ai-router|adapters-windows|adapters-hardware-tap|build-target-a|build-target-b)/src/|api/)' || true)
           if [ -n "$CONTRACT_TOUCHED" ]; then
-            DOC_UPDATED=$(echo "$CHANGED" | grep -E '^(\.ai/doc-api\.md|api/openapi/openapi\.yaml)$' || true)
-            if [ -z "$DOC_UPDATED" ]; then
-              echo "::warning::Code in crates/ or api/ changed without updating .ai/doc-api.md or api/openapi/openapi.yaml. Ensure Doc API & OpenAPI 3.1 are synchronized if any endpoint, IPC command, schema, or port contract changed."
+            DOC_API_UPDATED=$(echo "$CHANGED" | grep -E '^\.ai/doc-api\.md$' || true)
+            if [ -z "$DOC_API_UPDATED" ]; then
+              echo "::error::Contract-affecting files in crates/ or api/ changed without updating .ai/doc-api.md. Update .ai/doc-api.md whenever any HTTP endpoint, AI Router schema, IPC command or event, port, or metric changes."
+              exit 1
+            fi
+          fi
+          OPENAPI_TOUCHED=$(echo "$CHANGED" | grep -E '^(crates/ai-router/src/(contract|local|cloud)/|crates/ai-router/src/lib\.rs$|api/)' || true)
+          if [ -n "$OPENAPI_TOUCHED" ]; then
+            OPENAPI_UPDATED=$(echo "$CHANGED" | grep -E '^api/openapi/openapi\.yaml$' || true)
+            if [ -z "$OPENAPI_UPDATED" ]; then
+              echo "::error::HTTP endpoint or AI Router schema files changed without updating api/openapi/openapi.yaml."
+              exit 1
             fi
           fi
 

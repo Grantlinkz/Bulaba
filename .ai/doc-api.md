@@ -17,7 +17,8 @@ The `ai-router` crate wraps localhost-bound offline models (`127.0.0.1` Ollama /
 | :--- | :--- | :--- | :--- |
 | `GET` | `/healthz` | Liveness check for local AI Router / mock server | Local / Test |
 | `GET` | `/ready` | Readiness check (verifies active Local/Cloud provider reachability & OS Keychain credential status) | Local / Test |
-| `POST` | `/v1/chat/completions` | OpenAI-compatible multimodal inference endpoint (`text` + `image_url`, `ResponseFormat.json_schema`, `choices[].message.content` parsed fail-closed into `AssistantSuggestion`, and SSE `stream: true` chunks) | Local (`127.0.0.1`) & Cloud (Opt-In) |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible multimodal inference endpoint (`text` + `image_url`, `ResponseFormat.json_schema`, `choices[].message.content` parsed fail-closed into `AssistantSuggestion`, and SSE `stream: true` chunks) | Local (`127.0.0.1`) & Cloud (Opt-In: OpenAI, Anthropic, etc.) |
+| `POST` | `/v1beta/openai/chat/completions` | Gemini OpenAI-compatible multimodal chat completions endpoint (used when `CloudProviderKind::Gemini` is configured with a root `base_url`; if `base_url` already ends with `/v1beta/openai`, `/chat/completions` is appended directly) | Cloud (Opt-In: Gemini) |
 | `POST` | `/v1/audio/transcriptions` | OpenAI-compatible STT transcription endpoint for 16 kHz PCM audio segments | Local (`127.0.0.1`) & Cloud (Opt-In) |
 
 ### `ai-router` Rust Surface (`crates/ai-router`)
@@ -84,7 +85,7 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 - `set_ai_mode(mode, consent_confirmed)` $\rightarrow$ Switches between `Local` (default) and `Cloud` (requires explicit opt-in + OS Keychain credential).
 - `trigger_capture()` $\rightarrow$ Hotkey-triggered capture-to-inference flow.
 - `panic_abort()` $\rightarrow$ Immediately purges `VideoRingBuffer` / `AudioFifoBuffer`, cancels in-flight AI requests, and reverts FSM to `Presenting.Manual` (or `Idle` if already `Idle`) in `< 50 ms`, returning `PanicAbortResult` (`snapshot`, `panic_abort_latency_ms`, `buffers_purged`, optional `cleanup_error` when media cleanup fails so `buffers_purged: true` is reported only when cleanup actually ran).
-- `update_overlay_interactive_rects(rects)` $\rightarrow$ Reports UI `[data-interactive="true"]` screen-space `InteractiveRect`s to the Win32 `OverlayClickThroughController` so non-control regions remain click-through.
+- `update_overlay_interactive_rects(rects)` $\rightarrow$ Reports UI `[data-interactive="true"]` CSS-pixel client-area `InteractiveRect`s to the Win32 `OverlayClickThroughController` so non-control regions remain click-through.
 
 ### Target A Exclusive Commands (`profile-a-auto-capable`) & `adapters-windows/src/input`
 - `issue_capability_token(target_hwnd_allowlist)` $\rightarrow$ Verifies Windows accessibility/input permissions (`os_input_permission_ready` via `preflight_os_input_ready()`, fail-closed `false` on non-Windows or COM/UIA init failure) and mints a short-lived, session-scoped HMAC-SHA256 signed `CapabilityToken` via `HmacCapabilityAuthority` (signing key stays in OS Keychain / backend memory).
