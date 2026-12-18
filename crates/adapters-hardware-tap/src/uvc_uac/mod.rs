@@ -625,7 +625,7 @@ mod tests {
     #[ignore = "Requires physical USB 3.0 UVC/UAC capture card and EDID-managing HDMI splitter"]
     fn physical_uvc_uac_device_probe() {
         let mut backend = os_backend::PlatformUvcUacBackend;
-        assert!(!backend.device_present());
+        assert!(!UvcFrameBackend::device_present(&backend));
         let _ = backend.poll_uvc_frame(0);
     }
 }

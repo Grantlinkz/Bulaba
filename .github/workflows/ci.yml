@@ -197,7 +197,7 @@ jobs:
               exit 1
             fi
           fi
-          OPENAPI_TOUCHED=$(echo "$CHANGED" | grep -E '^(crates/ai-router/src/(contract|local|cloud)/|crates/ai-router/src/lib\.rs$|api/)' || true)
+          OPENAPI_TOUCHED=$(echo "$CHANGED" | grep -E '^(crates/core-domain/src/ports/mod\.rs$|crates/ai-router/src/(contract|local|cloud)/|crates/ai-router/src/lib\.rs$|api/)' || true)
           if [ -n "$OPENAPI_TOUCHED" ]; then
             OPENAPI_UPDATED=$(echo "$CHANGED" | grep -E '^api/openapi/openapi\.yaml$' || true)
             if [ -z "$OPENAPI_UPDATED" ]; then

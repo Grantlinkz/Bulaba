@@ -242,7 +242,7 @@ pub mod win32 {
     use core_domain::buffers::VideoFrame;
     use core_domain::ports::{AudioPort, ScreenPort};
     use core_domain::DomainError;
-    use windows::core::{Interface, HRESULT};
+    use windows::core::Interface;
     use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
@@ -514,7 +514,6 @@ pub mod win32 {
         _audio_client: IAudioClient,
         capture_client: IAudioCaptureClient,
         channels: usize,
-        sample_rate: u32,
         bits_per_sample: u16,
         is_float: bool,
         resampler: super::StreamingResampler,
@@ -546,7 +545,7 @@ pub mod win32 {
                 let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let com_initialized_here = if hr.is_ok() {
                     true
-                } else if hr == HRESULT::from(RPC_E_CHANGED_MODE) {
+                } else if hr == RPC_E_CHANGED_MODE {
                     false
                 } else {
                     return Err(DomainError::PortError(format!(
@@ -634,7 +633,6 @@ pub mod win32 {
                     _audio_client: audio_client,
                     capture_client,
                     channels,
-                    sample_rate,
                     bits_per_sample,
                     is_float,
                     resampler: super::StreamingResampler::new(sample_rate),
