@@ -833,10 +833,7 @@ pub async fn execute_trigger_capture(
             )
         };
         if let Some(handle) = app {
-            let _ = handle.emit(
-                EVENT_FSM_STATE_CHANGED,
-                FsmStateChangedEvent { snapshot },
-            );
+            let _ = handle.emit(EVENT_FSM_STATE_CHANGED, FsmStateChangedEvent { snapshot });
         }
         return Err(
             "no capture context available (no audio transcript or OCR context)".to_string(),
