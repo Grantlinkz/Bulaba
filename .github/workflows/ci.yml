@@ -1,0 +1,270 @@
+name: Bulaba CI — Profile-Gated Execution System
+
+on:
+  push:
+    branches: [main, master, Bulaba, "feat/*", "fix/*"]
+  pull_request:
+    branches: [main, master, Bulaba]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint-and-typecheck:
+    name: Lint and Typecheck
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check Rust formatting and Clippy lints
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.toml") {
+            cargo fmt --all -- --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo clippy --workspace --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Phase 0: Cargo.toml not yet created; skipping Rust lint/typecheck."
+          }
+
+      - name: Setup Node.js for UI typecheck & lint
+        if: hashFiles('ui/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Run UI lint and TypeScript typecheck
+        if: hashFiles('ui/package.json') != ''
+        working-directory: ui
+        shell: pwsh
+        run: |
+          npm ci
+          npm run lint --if-present
+          npm run typecheck --if-present
+
+  security-and-logging-audit:
+    name: Security, Symbol Isolation & Secured Logging Audit
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & llvm-tools
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Generate Cargo.lock if absent for audit
+        if: hashFiles('Cargo.toml') != '' && hashFiles('Cargo.lock') == ''
+        shell: pwsh
+        run: cargo generate-lockfile
+
+      - name: Audit dependencies (cargo-audit)
+        if: hashFiles('Cargo.toml') != ''
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Secured Logging & Secret Hygiene Audit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $violations = @()
+
+          if (Test-Path "crates") {
+            # Disallow raw stdout/debug macros in production crate sources (allow in tests/benches and Cargo build.rs)
+            $srcFiles = Get-ChildItem -Path "crates" -Recurse -Include *.rs | Where-Object {
+              $_.FullName -notmatch "\\tests\\" -and $_.FullName -notmatch "\\benches\\" -and $_.Name -ne "build.rs"
+            }
+            foreach ($f in $srcFiles) {
+              $matches = Select-String -Path $f.FullName -Pattern "\b(println!|eprintln!|dbg!)\s*\("
+              if ($matches) {
+                $violations += "Raw stdout/debug macro in $($f.FullName): $($matches.LineNumber -join ', ')"
+              }
+              # Check for unredacted sensitive field/key-value logging (e.g. api_key = ..., %api_key, ?secret_key)
+              $secretLog = Select-String -Path $f.FullName -Pattern "(tracing::|log::).*((api_key|capability_token|authorization|secret_key|password|raw_transcript)\s*=|[%?]\s*(api_key|capability_token|authorization|secret_key|password|raw_transcript))" -CaseSensitive:$false
+              if ($secretLog) {
+                $violations += "Potential unredacted secret/PII in log macro in $($f.FullName): $($secretLog.LineNumber -join ', ')"
+              }
+            }
+          }
+
+          if (Test-Path "ui") {
+            $uiFiles = Get-ChildItem -Path "ui" -Recurse -Include *.ts,*.tsx,*.js,*.jsx | Where-Object {
+              $_.FullName -notmatch "node_modules" -and $_.FullName -notmatch "\.test\." -and $_.FullName -notmatch "\.spec\."
+            }
+            foreach ($f in $uiFiles) {
+              $consoleMatches = Select-String -Path $f.FullName -Pattern "\bconsole\.(log|debug|info|warn|error)\s*\("
+              if ($consoleMatches) {
+                $violations += "Raw console.* call in $($f.FullName): $($consoleMatches.LineNumber -join ', ')"
+              }
+            }
+          }
+
+          if ($violations.Count -gt 0) {
+            $violations | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "Secured Logging & Secret Hygiene Audit passed."
+
+      - name: Build Target B & Run Static Binary Symbol Audit Gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_TOOLS_BIN="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin"
+          if [ -d "$LLVM_TOOLS_BIN" ]; then
+            export PATH="$LLVM_TOOLS_BIN:$PATH"
+          fi
+          if [ -f "Cargo.toml" ] && [ -d "crates/build-target-b" ]; then
+            cargo build --release -p build-target-b
+            if [ -f "scripts/verify-binary-symbols.sh" ]; then
+              bash scripts/verify-binary-symbols.sh target/release/build-target-b.exe
+            else
+              echo "::error::scripts/verify-binary-symbols.sh is missing while build-target-b exists."
+              exit 1
+            fi
+          else
+            echo "Phase 0: build-target-b not yet created; skipping static binary symbol audit."
+          fi
+
+  openapi-and-doc-api-sync:
+    name: OpenAPI 3.1 & Doc API Contract Sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Verify Doc API & OpenAPI 3.1 specification presence and validity
+        run: |
+          set -euo pipefail
+          if [ ! -f ".ai/doc-api.md" ]; then
+            echo "::error::.ai/doc-api.md is missing."
+            exit 1
+          fi
+
+          if [ -f "api/openapi/openapi.yaml" ]; then
+            python3 -c "import yaml" 2>/dev/null || pip3 install --quiet pyyaml
+            python3 - <<'EOF'
+          import sys, yaml
+          with open("api/openapi/openapi.yaml", "r", encoding="utf-8") as f:
+              spec = yaml.safe_load(f)
+          version = str(spec.get("openapi", ""))
+          if not version.startswith("3.1"):
+              print(f"::error::OpenAPI version must be 3.1.x, got '{version}'")
+              sys.exit(1)
+          print(f"Validated OpenAPI {version} spec with {len(spec.get('paths', {}))} paths.")
+          EOF
+          else
+            echo "Phase 0: api/openapi/openapi.yaml not yet created; Doc API markdown verified."
+          fi
+
+      - name: Enforce Doc API / OpenAPI sync on contract-affecting changes
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
+          CONTRACT_TOUCHED=$(echo "$CHANGED" | grep -E '^(crates/(core-domain|ai-router|adapters-windows|adapters-hardware-tap|build-target-a|build-target-b)/src/|api/)' || true)
+          if [ -n "$CONTRACT_TOUCHED" ]; then
+            DOC_API_UPDATED=$(echo "$CHANGED" | grep -E '^\.ai/doc-api\.md$' || true)
+            if [ -z "$DOC_API_UPDATED" ]; then
+              echo "::error::Contract-affecting files in crates/ or api/ changed without updating .ai/doc-api.md. Update .ai/doc-api.md whenever any HTTP endpoint, AI Router schema, IPC command or event, port, or metric changes."
+              exit 1
+            fi
+          fi
+          OPENAPI_TOUCHED=$(echo "$CHANGED" | grep -E '^(crates/core-domain/src/ports/mod\.rs$|crates/ai-router/src/(contract|local|cloud)/|crates/ai-router/src/lib\.rs$|api/)' || true)
+          if [ -n "$OPENAPI_TOUCHED" ]; then
+            OPENAPI_UPDATED=$(echo "$CHANGED" | grep -E '^api/openapi/openapi\.yaml$' || true)
+            if [ -z "$OPENAPI_UPDATED" ]; then
+              echo "::error::HTTP endpoint or AI Router schema files changed without updating api/openapi/openapi.yaml."
+              exit 1
+            fi
+          fi
+
+  test-suites:
+    name: Test Suites (Core Domain, AI Router & Dual-Target Builds)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run Fast Domain & AI Contract Test Suites
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.toml") {
+            $excludeArgs = @()
+            if (Test-Path "crates/build-target-a") { $excludeArgs += @("--exclude", "build-target-a") }
+            if (Test-Path "crates/build-target-b") { $excludeArgs += @("--exclude", "build-target-b") }
+            cargo test --workspace @excludeArgs
+          } else {
+            Write-Host "Phase 0: Cargo.toml not yet created; skipping Rust unit/property tests."
+          }
+
+      - name: Dual-Target Build Matrix (Target A & Target B Isolation)
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.toml") {
+            if (Test-Path "crates/build-target-a") {
+              cargo test -p build-target-a
+            }
+            if (Test-Path "crates/build-target-b") {
+              cargo test -p build-target-b
+            }
+          } else {
+            Write-Host "Phase 0: Dual-target crates not yet created; skipping target build matrix."
+          }
+
+      - name: Setup Node.js & Run UI Tests
+        if: hashFiles('ui/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Run UI Test Suite
+        if: hashFiles('ui/package.json') != ''
+        working-directory: ui
+        shell: pwsh
+        run: |
+          npm ci
+          npm test --if-present

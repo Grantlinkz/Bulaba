@@ -1,0 +1,28 @@
+[package]
+name = "ai-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "OpenAI-compatible AI Router with Local/Cloud modes, prompt-injection delimiters, PII redaction, and fail-closed schema validation"
+
+[features]
+default = []
+profile-a-auto-capable = ["core-domain/profile-a-auto-capable"]
+
+[dependencies]
+core-domain = { path = "../core-domain" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { version = "1.40", features = ["rt-multi-thread", "sync", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
+bytes = "1.7"
+futures-util = "0.3"
+url = "2.5"
+
+[dev-dependencies]
+axum = { version = "0.7", features = ["multipart"] }
+tokio-test = "0.4"
+tracing-subscriber = { version = "0.3", features = ["json"] }

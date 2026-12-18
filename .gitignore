@@ -1,0 +1,63 @@
+# Local planning & task specification PDFs (distilled into .ai/)
+tasks/
+
+# Rust / Cargo build artifacts
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Node / UI (Tauri frontend)
+node_modules/
+dist/
+.test-dist/
+build/
+.vite/
+.turbo/
+*.tsbuildinfo
+
+# Tauri bundle outputs
+*.AppImage
+*.msi
+*.exe
+*.dmg
+*.deb
+*.rpm
+
+# Environment variables & secrets (never commit credentials or capability keys)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
+# Calibration / ephemeral runtime data (biometric/audio/video must stay ephemeral or explicitly consented local)
+*.wav
+*.pcm
+*.raw
+*.yuv
+calibration/
+
+# Logs, coverage & caches
+*.log
+logs/
+coverage/
+lcov.info
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
