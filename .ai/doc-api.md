@@ -83,7 +83,7 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 - `get_session_state` $\rightarrow$ Returns `SessionStateSnapshot` (`session_id`, `state`, `ai_mode`, `capture_consent_granted`, `cloud_consent_granted`, `os_input_permission_ready`, `abort_reason`, `revision`).
 - `grant_capture_consent(accepted)` $\rightarrow$ Records explicit first-run operator consent for audio/screen capture (required for all-party recording compliance before leaving `Idle`; revoking purges ephemeral media buffers).
 - `set_ai_mode(mode, consent_confirmed)` $\rightarrow$ Switches between `Local` (default) and `Cloud` (requires explicit opt-in + OS Keychain credential).
-- `trigger_capture()` $\rightarrow$ Hotkey-triggered capture-to-inference flow.
+- `trigger_capture()` $\rightarrow$ Hotkey-triggered capture-to-inference flow: derives `transcript_segment` from buffered PCM audio (via `AiRouter::transcribe_audio`) and `ocr_context`, returning an explicit no-context error (reverting FSM cleanly to `Presenting.Manual`) when neither is available.
 - `panic_abort()` $\rightarrow$ Immediately purges `VideoRingBuffer` / `AudioFifoBuffer`, cancels in-flight AI requests, and reverts FSM to `Presenting.Manual` (or `Idle` if already `Idle`) in `< 50 ms`, returning `PanicAbortResult` (`snapshot`, `panic_abort_latency_ms`, `buffers_purged`, optional `cleanup_error` when media cleanup fails so `buffers_purged: true` is reported only when cleanup actually ran).
 - `update_overlay_interactive_rects(rects)` $\rightarrow$ Reports UI `[data-interactive="true"]` CSS-pixel client-area `InteractiveRect`s to the Win32 `OverlayClickThroughController` so non-control regions remain click-through.
 

@@ -98,6 +98,7 @@ pub struct AppState {
     pub input_adapter: Mutex<WindowsInputAdapter>,
     os_input_ready_override: Option<bool>,
     panic_hotkey_registered: AtomicBool,
+    capture_paused_on_panic: AtomicBool,
     capability_ttl_ms: u64,
     trace_counter: AtomicU64,
 }
@@ -172,6 +173,7 @@ impl AppState {
             input_adapter: Mutex::new(input_adapter),
             os_input_ready_override,
             panic_hotkey_registered: AtomicBool::new(os_input_ready_override.is_some()),
+            capture_paused_on_panic: AtomicBool::new(false),
             capability_ttl_ms,
             session_id,
             trace_counter: AtomicU64::new(1),
@@ -189,6 +191,21 @@ impl AppState {
     pub fn set_panic_hotkey_registered(&self, registered: bool) {
         self.panic_hotkey_registered
             .store(registered, Ordering::Release);
+    }
+
+    /// Returns `true` when capture consent is active and capture is not paused by panic or containment.
+    #[must_use]
+    pub fn is_capture_active(&self) -> bool {
+        if self.capture_paused_on_panic.load(Ordering::Acquire) {
+            return false;
+        }
+        self.fsm
+            .lock()
+            .map(|fsm| {
+                fsm.capture_consent_granted()
+                    && !matches!(fsm.state(), FsmState::ContainmentAborting { .. })
+            })
+            .unwrap_or(false)
     }
 
     /// Verifies Windows OS input / UIA COM / desktop readiness (fail-closed `false` on
@@ -238,6 +255,7 @@ impl AppState {
     /// and reverting to `Presenting.Manual`.
     pub fn execute_panic_abort(&self) -> Result<PanicAbortResult, DomainError> {
         let start_ms = self.clock.now_ms();
+        self.capture_paused_on_panic.store(true, Ordering::Release);
         self.input_abort_signal.trigger_abort();
         let input_flush_res = match self.input_adapter.lock() {
             Ok(mut input) => input.abort_and_flush().map_err(|e| e.to_string()),
@@ -625,8 +643,12 @@ fn grant_capture_consent(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
-    if !accepted {
-        state.purge_ephemeral_media();
+    if accepted {
+        state
+            .capture_paused_on_panic
+            .store(false, Ordering::Release);
+    } else {
+        state.purge_ephemeral_media()?;
     }
     let snapshot = {
         let mut fsm = state
@@ -722,10 +744,20 @@ async fn trigger_capture(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
+    execute_trigger_capture(&state, Some(&app)).await
+}
+
+/// Captures available context from `MediaPipelineState`, transcribes any buffered PCM audio,
+/// and invokes `AiRouter::infer_async`, returning an explicit no-context error if neither
+/// transcript nor OCR context is available.
+pub async fn execute_trigger_capture(
+    state: &Arc<AppState>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SessionStateSnapshot, String> {
     let trace_id = state.next_trace_id();
     let start_ms = state.clock.now_ms();
 
-    let (ai_mode, has_video) = {
+    let (ai_mode, pcm_samples) = {
         let mut fsm = state
             .fsm
             .lock()
@@ -734,17 +766,88 @@ async fn trigger_capture(
             .map_err(|e| e.to_string())?;
         fsm.apply(FsmEvent::CaptureCompleted, None)
             .map_err(|e| e.to_string())?;
-        let has_video = state
+        let pcm_samples = state
             .media
             .lock()
-            .map(|m| !m.video_ring.is_empty())
-            .unwrap_or(false);
-        (fsm.ai_mode(), has_video)
+            .map(|mut m| m.audio_fifo.drain_samples(m.audio_fifo.len()))
+            .unwrap_or_default();
+        (fsm.ai_mode(), pcm_samples)
     };
 
+    let transcript_segment = if !pcm_samples.is_empty() {
+        let pcm_bytes = crate::pipeline::pcm_i16_to_le_bytes(&pcm_samples);
+        let idempotency_key = format!("{}:{trace_id}", state.session_id);
+        let router = state.ai_router.read().await;
+        match router
+            .transcribe_audio(ai_mode, &pcm_bytes, None, &idempotency_key, &trace_id)
+            .await
+        {
+            Ok(stt) => {
+                let trimmed = stt.text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %state.session_id,
+                    trace_id = %trace_id,
+                    error = %err,
+                    "trigger_capture STT failed"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let ocr_context: Option<String> = None;
+
+    if transcript_segment.is_none() && ocr_context.is_none() {
+        let snapshot = {
+            let mut fsm = state
+                .fsm
+                .lock()
+                .map_err(|_| "SessionFsm lock poisoned".to_string())?;
+            let _ = fsm.apply(FsmEvent::InferenceFailedSchema, None);
+            let _ = fsm.apply(
+                FsmEvent::ContainmentCompleted {
+                    revert_to_idle: false,
+                },
+                None,
+            );
+            let mut extras = state
+                .extras
+                .lock()
+                .map_err(|_| "SessionExtras lock poisoned".to_string())?;
+            extras.authorized_hwnd_allowlist = None;
+            extras.revision = extras.revision.saturating_add(1);
+            snapshot_from_fsm(
+                &state.session_id,
+                &fsm,
+                state.os_input_permission_ready(),
+                &extras,
+            )
+        };
+        if let Some(handle) = app {
+            let _ = handle.emit(
+                EVENT_FSM_STATE_CHANGED,
+                FsmStateChangedEvent { snapshot },
+            );
+        }
+        return Err(
+            "no capture context available (no audio transcript or OCR context)".to_string(),
+        );
+    }
+
+    let has_video = ocr_context.is_some();
+    let has_audio = transcript_segment.is_some();
     let prompt_router = PromptRouter::new(Persona::DecisionSupport, 4);
     let route = prompt_router
-        .build_route(has_video, true, ai_mode)
+        .build_route(has_video, has_audio, ai_mode)
         .unwrap_or(core_domain::router::PromptRouteConfig {
             modality: Modality::AudioOnly,
             persona: Persona::DecisionSupport,
@@ -756,8 +859,8 @@ async fn trigger_capture(
         session_id: state.session_id.clone(),
         trace_id: trace_id.clone(),
         route,
-        transcript_segment: None,
-        ocr_context: None,
+        transcript_segment,
+        ocr_context,
     };
 
     let infer_res: Result<AssistantSuggestion, DomainError> = {
@@ -803,7 +906,7 @@ async fn trigger_capture(
                     },
                     None,
                 );
-                state.purge_ephemeral_media();
+                let _ = state.purge_ephemeral_media();
                 extras.authorized_hwnd_allowlist = None;
                 extras.last_abort_reason = Some(AbortReason::SchemaFail);
                 extras.revision = extras.revision.saturating_add(1);
@@ -830,15 +933,17 @@ async fn trigger_capture(
         "trigger_capture completed"
     );
 
-    if let Some(suggestion) = maybe_suggestion {
-        let _ = app.emit(EVENT_AI_SUGGESTION_READY, suggestion);
+    if let Some(handle) = app {
+        if let Some(suggestion) = maybe_suggestion {
+            let _ = handle.emit(EVENT_AI_SUGGESTION_READY, suggestion);
+        }
+        let _ = handle.emit(
+            EVENT_FSM_STATE_CHANGED,
+            FsmStateChangedEvent {
+                snapshot: snapshot.clone(),
+            },
+        );
     }
-    let _ = app.emit(
-        EVENT_FSM_STATE_CHANGED,
-        FsmStateChangedEvent {
-            snapshot: snapshot.clone(),
-        },
-    );
     Ok(snapshot)
 }
 
@@ -997,6 +1102,139 @@ pub async fn process_media_tick(
     Ok(outcome.sync_event)
 }
 
+/// Spawns the Target A screen + audio capture loop.
+///
+/// Adapters are initialized only after capture consent is granted and are dropped
+/// (with ephemeral buffers purged) on consent revocation, panic abort, or shutdown.
+fn spawn_media_capture_producer(
+    app_handle: tauri::AppHandle,
+    state: Arc<AppState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    tauri::async_runtime::spawn(async move {
+        #[cfg(windows)]
+        use adapters_windows::capture::win32::{DxgiScreenAdapter, WasapiLoopbackAdapter};
+        #[cfg(windows)]
+        use core_domain::ports::{AudioPort, ScreenPort};
+
+        #[cfg(windows)]
+        let mut screen: Option<DxgiScreenAdapter> = None;
+        #[cfg(windows)]
+        let mut audio: Option<WasapiLoopbackAdapter> = None;
+        #[cfg(windows)]
+        let mut init_attempted = false;
+
+        let mut was_active = false;
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(33));
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        #[cfg(windows)]
+                        {
+                            drop(screen.take());
+                            drop(audio.take());
+                        }
+                        let _ = state.purge_ephemeral_media();
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if !state.is_capture_active() {
+                        if was_active {
+                            #[cfg(windows)]
+                            {
+                                drop(screen.take());
+                                drop(audio.take());
+                                init_attempted = false;
+                            }
+                            let _ = state.purge_ephemeral_media();
+                            was_active = false;
+                        }
+                        continue;
+                    }
+                    was_active = true;
+
+                    let now_ms = state.clock.now_ms();
+                    #[cfg(windows)]
+                    let (frame, pcm_samples) = {
+                        if !init_attempted {
+                            init_attempted = true;
+                            if screen.is_none() {
+                                match DxgiScreenAdapter::new(0) {
+                                    Ok(adapter) => screen = Some(adapter),
+                                    Err(err) => tracing::warn!(
+                                        session_id = %state.session_id,
+                                        error = %err,
+                                        "DXGI screen capture unavailable"
+                                    ),
+                                }
+                            }
+                            if audio.is_none() {
+                                match WasapiLoopbackAdapter::new() {
+                                    Ok(adapter) => audio = Some(adapter),
+                                    Err(err) => tracing::warn!(
+                                        session_id = %state.session_id,
+                                        error = %err,
+                                        "WASAPI loopback audio capture unavailable"
+                                    ),
+                                }
+                            }
+                        }
+
+                        let frame = screen.as_mut().and_then(|s| match s.capture_frame(now_ms) {
+                            Ok(f) if f.width > 0 && f.height > 0 && !f.data.is_empty() => Some(f),
+                            Ok(_) => None,
+                            Err(err) => {
+                                tracing::warn!(
+                                    session_id = %state.session_id,
+                                    error = %err,
+                                    "DXGI capture_frame error"
+                                );
+                                None
+                            }
+                        });
+                        let pcm_samples = audio
+                            .as_mut()
+                            .and_then(|a| match a.read_pcm_samples(now_ms) {
+                                Ok(samples) => Some(samples),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        session_id = %state.session_id,
+                                        error = %err,
+                                        "WASAPI read_pcm_samples error"
+                                    );
+                                    None
+                                }
+                            })
+                            .unwrap_or_default();
+                        (frame, pcm_samples)
+                    };
+
+                    #[cfg(not(windows))]
+                    let (frame, pcm_samples): (
+                        Option<core_domain::buffers::VideoFrame>,
+                        Vec<i16>,
+                    ) = (None, Vec::new());
+
+                    if frame.is_some() || !pcm_samples.is_empty() {
+                        if let Err(err) =
+                            process_media_tick(&state, frame, &pcm_samples, Some(&app_handle)).await
+                        {
+                            tracing::warn!(
+                                session_id = %state.session_id,
+                                error = %err,
+                                "media capture tick failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Boots the Build Target A Tauri v2 application.
 pub fn run() {
     let _ = ai_router::env::load_dotenv();
@@ -1012,11 +1250,20 @@ pub fn run() {
         }
     };
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let capture_state = Arc::clone(&app_state);
+    let shutdown_state = Arc::clone(&app_state);
     let panic_state = Arc::clone(&app_state);
-    let result = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(app_state)
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            spawn_media_capture_producer(
+                app_handle.clone(),
+                Arc::clone(&capture_state),
+                shutdown_rx.clone(),
+            );
+
             let callback_state = Arc::clone(&panic_state);
             if let Ok(listener) = PanicHotkeyListener::start(
                 panic_state.input_abort_signal.clone(),
@@ -1081,11 +1328,25 @@ pub fn run() {
             get_foreground_hwnd,
             execute_auto_action,
             update_overlay_interactive_rects,
-        ])
-        .run(tauri::generate_context!());
+        ]);
 
-    if let Err(err) = result {
-        tracing::error!(error = %err, "Tauri runtime exited with error");
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(move |_app_handle, event| {
+                if matches!(
+                    event,
+                    tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+                ) {
+                    let _ = shutdown_tx.send(true);
+                    let _ = shutdown_state.purge_ephemeral_media();
+                }
+            });
+        }
+        Err(err) => {
+            let _ = shutdown_tx.send(true);
+            let _ = shutdown_state.purge_ephemeral_media();
+            tracing::error!(error = %err, "Tauri runtime exited with error");
+        }
     }
 }
 
@@ -1564,5 +1825,136 @@ mod tests {
             assert!(media.video_ring.is_empty());
             assert!(media.audio_fifo.is_empty());
         }
+    }
+
+    #[test]
+    fn capture_active_gates_on_consent_and_pauses_on_panic() {
+        let state = test_app_state("http://127.0.0.1:11435");
+        assert!(!state.is_capture_active());
+
+        {
+            let mut fsm = state.fsm.lock().expect("fsm lock");
+            fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
+                .expect("grant consent");
+        }
+        assert!(state.is_capture_active());
+
+        let _ = state.execute_panic_abort().expect("panic abort");
+        assert!(!state.is_capture_active());
+
+        {
+            let mut fsm = state.fsm.lock().expect("fsm lock");
+            fsm.apply(FsmEvent::GrantCaptureConsent { accepted: false }, None)
+                .expect("revoke consent");
+        }
+        assert!(!state.is_capture_active());
+    }
+
+    #[tokio::test]
+    async fn trigger_capture_returns_explicit_no_context_error_without_calling_llm() {
+        let chat_calls = Arc::new(AtomicU64::new(0));
+        let chat_calls_handler = Arc::clone(&chat_calls);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let calls = Arc::clone(&chat_calls_handler);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "id": "unexpected", "choices": [] }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = test_app_state(&format!("http://{addr}"));
+        {
+            let mut fsm = state.fsm.lock().expect("fsm lock");
+            fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
+                .expect("grant consent");
+        }
+
+        let err = execute_trigger_capture(&state, None)
+            .await
+            .expect_err("expected explicit no-context error");
+        assert!(err.contains("no capture context available"));
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            state.snapshot().expect("snapshot").state,
+            "Presenting.Manual"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn trigger_capture_transcribes_buffered_audio_into_chat_request() {
+        let captured_user_prompt = Arc::new(Mutex::new(String::new()));
+        let captured_prompt_handler = Arc::clone(&captured_user_prompt);
+
+        let app = Router::new()
+            .route(
+                "/v1/audio/transcriptions",
+                post(|| async { Json(json!({ "text": "Summarize quarterly latency metrics." })) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let prompt_out = Arc::clone(&captured_prompt_handler);
+                    async move {
+                        if let Some(content) = body["messages"][1]["content"].as_str() {
+                            *prompt_out.lock().expect("prompt lock") = content.to_string();
+                        }
+                        let suggestion = AssistantSuggestion {
+                            suggestion_id: "sug-trigger-1".to_string(),
+                            mode: PresentationMode::ManualCard,
+                            talking_points: vec!["Latency is within budget.".to_string()],
+                            proposed_action: None,
+                            confidence: 0.9,
+                            trace_id: "test-sess-trace-1".to_string(),
+                        };
+                        let content = serde_json::to_string(&suggestion).expect("serialize");
+                        Json(json!({
+                            "id": "chatcmpl-trigger-1",
+                            "choices": [{ "message": { "role": "assistant", "content": content } }]
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = test_app_state(&format!("http://{addr}"));
+        {
+            let mut fsm = state.fsm.lock().expect("fsm lock");
+            fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
+                .expect("grant consent");
+        }
+        {
+            let mut media = state.media.lock().expect("media lock");
+            let _ = media.audio_fifo.push_samples(100, &[1_200i16; 320]);
+        }
+
+        let snap = execute_trigger_capture(&state, None)
+            .await
+            .expect("trigger_capture with audio context");
+        assert_eq!(snap.state, "Presenting.Manual");
+        let prompt = captured_user_prompt.lock().expect("prompt lock").clone();
+        assert!(prompt.contains("Summarize quarterly latency metrics."));
+
+        server_task.abort();
     }
 }
