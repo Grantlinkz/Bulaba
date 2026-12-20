@@ -42,10 +42,17 @@ export function renderCompanionDashboardHtml(
   tapReport: HardwareTapReport,
   suggestion: AssistantSuggestion | null,
   avSync: AvSyncStatusEvent | null,
+  captureError: string | null = null,
 ): string {
   const syncLine = avSync
     ? `A/V Sync: ${escapeHtml(avSync.status)} (${avSync.drift_ms} ms)`
     : "A/V Sync: waiting";
+
+  const captureErrorHtml = captureError
+    ? `<section class="interactive-panel" data-role="capture-error" role="alert">
+        <strong>Capture Rejected:</strong> ${escapeHtml(captureError)}
+      </section>`
+    : "";
 
   const suggestionHtml = suggestion
     ? renderTalkingPointCards(suggestion)
@@ -70,6 +77,7 @@ export function renderCompanionDashboardHtml(
         </div>
       </section>
       ${renderHardwareTapPanel(tapReport)}
+      ${captureErrorHtml}
       ${renderCaptureConsentGate(snapshot.capture_consent_granted)}
       ${renderAiModeSwitcher(snapshot.ai_mode, snapshot.cloud_consent_granted)}
     </div>
@@ -99,6 +107,7 @@ export class CompanionAppController {
   };
   private suggestion: AssistantSuggestion | null = null;
   private avSync: AvSyncStatusEvent | null = null;
+  private captureError: string | null = null;
   private readonly ipc: TargetBIpcClient;
   readonly logger = new StructuredLogger();
 
@@ -112,6 +121,10 @@ export class CompanionAppController {
 
   getHardwareTapReport(): HardwareTapReport {
     return this.tapReport;
+  }
+
+  getCaptureError(): string | null {
+    return this.captureError;
   }
 
   async refreshState(): Promise<SessionStateSnapshot> {
@@ -130,6 +143,7 @@ export class CompanionAppController {
   }
 
   async setConsent(accepted: boolean): Promise<SessionStateSnapshot> {
+    this.captureError = null;
     this.snapshot = await this.ipc.grantCaptureConsent(accepted);
     this.logger.log("info", "capture_consent_updated", { accepted });
     return this.snapshot;
@@ -145,11 +159,24 @@ export class CompanionAppController {
   }
 
   async triggerCapture(): Promise<SessionStateSnapshot> {
-    this.snapshot = await this.ipc.triggerCapture();
-    return this.snapshot;
+    this.captureError = null;
+    try {
+      this.snapshot = await this.ipc.triggerCapture();
+      return this.snapshot;
+    } catch (err) {
+      this.captureError =
+        err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
+      try {
+        await this.refreshState();
+      } catch {
+        // Best-effort snapshot refresh after rejection; preserve original error.
+      }
+      throw err;
+    }
   }
 
   async panicAbort(): Promise<SessionStateSnapshot> {
+    this.captureError = null;
     const res = await this.ipc.panicAbort();
     this.snapshot = res.snapshot;
     this.suggestion = null;
@@ -160,6 +187,7 @@ export class CompanionAppController {
   }
 
   onSuggestionReady(suggestion: AssistantSuggestion): void {
+    this.captureError = null;
     this.suggestion = suggestion;
   }
 
@@ -173,6 +201,7 @@ export class CompanionAppController {
       this.tapReport,
       this.suggestion,
       this.avSync,
+      this.captureError,
     );
   }
 }

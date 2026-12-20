@@ -187,6 +187,25 @@ pub struct VadInferenceContext<'a> {
     pub clock: &'a StdMonotonicClock,
     pub turn_counter: &'a AtomicU64,
     pub session_id: &'a str,
+    pub capture_generation: Option<&'a AtomicU64>,
+    pub expected_capture_generation: Option<u64>,
+    pub capture_pause_state: Option<&'a AtomicU64>,
+}
+
+fn is_capture_valid_for_vad(ctx: &VadInferenceContext<'_>) -> bool {
+    if let Some(pause_state) = ctx.capture_pause_state {
+        if (pause_state.load(Ordering::Acquire) & 1) != 0 {
+            return false;
+        }
+    }
+    if let (Some(gen_counter), Some(expected)) =
+        (ctx.capture_generation, ctx.expected_capture_generation)
+    {
+        if gen_counter.load(Ordering::SeqCst) != expected {
+            return false;
+        }
+    }
+    true
 }
 
 /// Executes a gated VAD-to-FSM-to-AI inference cycle without holding `SessionFsm` locks across `.await`.
@@ -208,6 +227,9 @@ pub async fn run_vad_inference_cycle(
             clock,
             turn_counter: &local_turn,
             session_id,
+            capture_generation: None,
+            expected_capture_generation: None,
+            capture_pause_state: None,
         },
         trace_id,
         pcm_samples,
@@ -239,6 +261,10 @@ pub async fn run_vad_inference_cycle_with_turn(
             return Ok(VadInferenceOutcome::Skipped("consent_required"));
         }
 
+        if !is_capture_valid_for_vad(&ctx) {
+            return Ok(VadInferenceOutcome::Skipped("capture_invalidated"));
+        }
+
         match fsm.state() {
             FsmState::Capturing | FsmState::Inferring | FsmState::ContainmentAborting { .. } => {
                 return Ok(VadInferenceOutcome::Skipped("fsm_busy_coalesced"));
@@ -260,7 +286,7 @@ pub async fn run_vad_inference_cycle_with_turn(
     let inference_res: Result<AssistantSuggestion, DomainError> = {
         let router = ctx.ai_router.read().await;
         let cancel = router.begin_turn_cancellation();
-        if ctx.turn_counter.load(Ordering::SeqCst) != turn_id {
+        if ctx.turn_counter.load(Ordering::SeqCst) != turn_id || !is_capture_valid_for_vad(&ctx) {
             Err(DomainError::PortError(
                 "VAD turn superseded before STT".to_string(),
             ))
@@ -277,7 +303,10 @@ pub async fn run_vad_inference_cycle_with_turn(
                 .await
             {
                 Ok(stt) => {
-                    if ctx.turn_counter.load(Ordering::SeqCst) != turn_id || cancel.is_cancelled() {
+                    if ctx.turn_counter.load(Ordering::SeqCst) != turn_id
+                        || cancel.is_cancelled()
+                        || !is_capture_valid_for_vad(&ctx)
+                    {
                         Err(DomainError::PortError(
                             "VAD turn cancelled before chat".to_string(),
                         ))

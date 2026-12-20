@@ -270,20 +270,21 @@ pub fn execute_grant_capture_consent(
     accepted: bool,
     app: Option<&tauri::AppHandle>,
 ) -> Result<SessionStateSnapshot, String> {
-    let mut snapshot = {
+    let snapshot = {
         let mut fsm = state
             .fsm
             .lock()
             .map_err(|_| "SessionFsm lock poisoned".to_string())?;
         fsm.apply(FsmEvent::GrantCaptureConsent { accepted }, None)
             .map_err(|e| e.to_string())?;
-        snapshot_from_fsm(&state.session_id, &fsm)
+        let mut snap = snapshot_from_fsm(&state.session_id, &fsm);
+        if !accepted {
+            let purge_res = state.purge_ephemeral_media();
+            snap.buffers_purged = Some(purge_res.is_ok());
+            snap.cleanup_error = purge_res.err();
+        }
+        snap
     };
-    if !accepted {
-        let purge_res = state.purge_ephemeral_media();
-        snapshot.buffers_purged = Some(purge_res.is_ok());
-        snapshot.cleanup_error = purge_res.err();
-    }
     if let Some(handle) = app {
         let _ = handle.emit(
             EVENT_FSM_STATE_CHANGED,
@@ -448,7 +449,7 @@ pub async fn execute_trigger_capture(
                 .lock()
                 .map_err(|_| "SessionFsm lock poisoned".to_string())?;
             if state.inference_turn_id.load(Ordering::SeqCst) != turn_id {
-                return state.snapshot().map_err(|e| e.to_string());
+                return Ok(snapshot_from_fsm(&state.session_id, &fsm));
             }
             let _ = fsm.apply(FsmEvent::InferenceFailedSchema, None);
             let _ = fsm.apply(

@@ -56,9 +56,13 @@ function bootstrap(): void {
       redraw();
     };
 
-    void run().catch(() => {
-      controller.logger.log("error", "companion_action_failed", { action });
-    });
+    void run()
+      .catch(() => {
+        controller.logger.log("error", "companion_action_failed", { action });
+      })
+      .finally(() => {
+        redraw();
+      });
   });
 
   void controller

@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.bulaba.targeta",
   "build": {
-    "frontendDist": "frontend-dist"
+    "frontendDist": "../../ui/dist/target-a-overlay"
   },
   "app": {
     "windows": [

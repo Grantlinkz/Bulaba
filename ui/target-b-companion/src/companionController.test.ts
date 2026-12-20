@@ -75,4 +75,56 @@ describe("CompanionAppController (Target B)", () => {
     assert.ok(html.includes('data-tap-status="hdcp_black_frame"'));
     assert.ok(html.includes("Degraded/HDCP frames: 3"));
   });
+
+  it("shows no-context triggerCapture rejection visibly and refreshes session snapshot", async () => {
+    const calls: string[] = [];
+    const controller = new CompanionAppController(
+      new TargetBIpcClient({
+        async invoke<T>(cmd: string): Promise<T> {
+          calls.push(cmd);
+          if (cmd === "trigger_capture") {
+            throw new Error(
+              "no capture context available (no audio transcript or OCR context)",
+            );
+          }
+          if (cmd === "get_session_state") {
+            return {
+              session_id: "b-2",
+              state: "Presenting.Manual",
+              ai_mode: "local",
+              capture_consent_granted: true,
+              cloud_consent_granted: false,
+              os_input_permission_ready: false,
+              abort_reason: null,
+            } as T;
+          }
+          if (cmd === "get_hardware_tap_status") {
+            return {
+              status: "ready",
+              edid_splitter_locked: true,
+              uvc_device_present: true,
+              uac_device_present: true,
+              consecutive_degraded_frames: 0,
+              last_updated_ms: 55,
+            } as T;
+          }
+          return undefined as T;
+        },
+      }),
+    );
+
+    await assert.rejects(
+      () => controller.triggerCapture(),
+      /no capture context available/,
+    );
+    assert.deepEqual(calls, [
+      "trigger_capture",
+      "get_session_state",
+      "get_hardware_tap_status",
+    ]);
+    assert.equal(controller.getState().state, "Presenting.Manual");
+    const html = controller.render();
+    assert.ok(html.includes('data-role="capture-error"'));
+    assert.ok(html.includes("no capture context available"));
+  });
 });

@@ -104,7 +104,7 @@ pub struct AppState {
     pub input_adapter: Mutex<WindowsInputAdapter>,
     os_input_ready_override: Option<bool>,
     panic_hotkey_registered: AtomicBool,
-    capture_paused_on_panic: AtomicBool,
+    capture_pause_state: AtomicU64,
     capability_ttl_ms: u64,
     pub inference_turn_id: AtomicU64,
     pub capture_generation: AtomicU64,
@@ -181,7 +181,7 @@ impl AppState {
             input_adapter: Mutex::new(input_adapter),
             os_input_ready_override,
             panic_hotkey_registered: AtomicBool::new(os_input_ready_override.is_some()),
-            capture_paused_on_panic: AtomicBool::new(false),
+            capture_pause_state: AtomicU64::new(0),
             capability_ttl_ms,
             session_id,
             inference_turn_id: AtomicU64::new(0),
@@ -203,10 +203,55 @@ impl AppState {
             .store(registered, Ordering::Release);
     }
 
+    /// Returns `true` when capture is currently paused due to panic abort.
+    #[must_use]
+    pub fn is_capture_paused(&self) -> bool {
+        (self.capture_pause_state.load(Ordering::Acquire) & 1) != 0
+    }
+
+    /// Returns the monotonic pause epoch incremented on every panic abort.
+    #[must_use]
+    pub fn capture_pause_epoch(&self) -> u64 {
+        self.capture_pause_state.load(Ordering::Acquire) >> 1
+    }
+
+    /// Atomically pauses capture and advances the pause epoch.
+    pub fn pause_capture_on_panic(&self) {
+        let _ = self
+            .capture_pause_state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                let next_epoch = (cur >> 1).wrapping_add(1);
+                Some((next_epoch << 1) | 1)
+            });
+    }
+
+    /// Clears the panic capture pause only if `capture_pause_state` is still at `expected_epoch`.
+    #[must_use]
+    pub fn rearm_capture_if_epoch(&self, expected_epoch: u64) -> bool {
+        let mut cur = self.capture_pause_state.load(Ordering::Acquire);
+        loop {
+            if (cur >> 1) != expected_epoch {
+                return false;
+            }
+            if (cur & 1) == 0 {
+                return true;
+            }
+            match self.capture_pause_state.compare_exchange_weak(
+                cur,
+                expected_epoch << 1,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Returns `true` when capture consent is active and capture is not paused by panic or containment.
     #[must_use]
     pub fn is_capture_active(&self) -> bool {
-        if self.capture_paused_on_panic.load(Ordering::Acquire) {
+        if self.is_capture_paused() {
             return false;
         }
         self.fsm
@@ -244,7 +289,7 @@ impl AppState {
             &fsm,
             self.os_input_permission_ready(),
             &extras,
-            self.capture_paused_on_panic.load(Ordering::Acquire),
+            self.is_capture_paused(),
         ))
     }
 
@@ -267,7 +312,7 @@ impl AppState {
     /// and reverting to `Presenting.Manual`.
     pub fn execute_panic_abort(&self) -> Result<PanicAbortResult, DomainError> {
         let start_ms = self.clock.now_ms();
-        self.capture_paused_on_panic.store(true, Ordering::Release);
+        self.pause_capture_on_panic();
         self.capture_generation.fetch_add(1, Ordering::SeqCst);
         self.input_abort_signal.trigger_abort();
         let input_flush_res = match self.input_adapter.lock() {
@@ -306,7 +351,7 @@ impl AppState {
                 &fsm,
                 self.os_input_permission_ready(),
                 &extras,
-                self.capture_paused_on_panic.load(Ordering::Acquire),
+                self.is_capture_paused(),
             )
         };
 
@@ -408,7 +453,7 @@ impl AppState {
             &fsm,
             self.os_input_permission_ready(),
             &extras,
-            self.capture_paused_on_panic.load(Ordering::Acquire),
+            self.is_capture_paused(),
         ))
     }
 
@@ -580,7 +625,7 @@ impl AppState {
             &fsm,
             self.os_input_permission_ready(),
             &extras,
-            self.capture_paused_on_panic.load(Ordering::Acquire),
+            self.is_capture_paused(),
         ))
     }
 }
@@ -673,21 +718,20 @@ pub fn execute_grant_capture_consent(
     accepted: bool,
     app: Option<&tauri::AppHandle>,
 ) -> Result<SessionStateSnapshot, String> {
-    if accepted {
-        state
-            .capture_paused_on_panic
-            .store(false, Ordering::Release);
-    } else {
-        state.capture_generation.fetch_add(1, Ordering::SeqCst);
-    }
+    let pre_rearm_epoch = state.capture_pause_epoch();
 
-    let mut snapshot = {
+    let snapshot = {
         let mut fsm = state
             .fsm
             .lock()
             .map_err(|_| "SessionFsm lock poisoned".to_string())?;
         fsm.apply(FsmEvent::GrantCaptureConsent { accepted }, None)
             .map_err(|e| e.to_string())?;
+        if accepted {
+            let _ = state.rearm_capture_if_epoch(pre_rearm_epoch);
+        } else {
+            state.capture_generation.fetch_add(1, Ordering::SeqCst);
+        }
         let mut extras = state
             .extras
             .lock()
@@ -697,20 +741,20 @@ pub fn execute_grant_capture_consent(
         }
         extras.last_abort_reason = None;
         extras.revision = extras.revision.saturating_add(1);
-        snapshot_from_fsm(
+        let mut snap = snapshot_from_fsm(
             &state.session_id,
             &fsm,
             state.os_input_permission_ready(),
             &extras,
-            state.capture_paused_on_panic.load(Ordering::Acquire),
-        )
+            state.is_capture_paused(),
+        );
+        if !accepted {
+            let purge_res = state.purge_ephemeral_media();
+            snap.buffers_purged = Some(purge_res.is_ok());
+            snap.cleanup_error = purge_res.err();
+        }
+        snap
     };
-
-    if !accepted {
-        let purge_res = state.purge_ephemeral_media();
-        snapshot.buffers_purged = Some(purge_res.is_ok());
-        snapshot.cleanup_error = purge_res.err();
-    }
 
     if let Some(handle) = app {
         let _ = handle.emit(
@@ -731,11 +775,13 @@ fn resume_capture(
     execute_resume_capture(&state, Some(&app))
 }
 
-/// Clears `capture_paused_on_panic` when capture consent is active and not in containment.
+/// Clears the panic capture pause when capture consent is active and not in containment,
+/// using an epoch check so a newer panic cannot be cleared while waiting for the FSM mutex.
 pub fn execute_resume_capture(
     state: &Arc<AppState>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<SessionStateSnapshot, String> {
+    let pre_rearm_epoch = state.capture_pause_epoch();
     let snapshot = {
         let fsm = state
             .fsm
@@ -747,9 +793,9 @@ pub fn execute_resume_capture(
         if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
             return Err("cannot resume capture while containment is active".to_string());
         }
-        state
-            .capture_paused_on_panic
-            .store(false, Ordering::Release);
+        if !state.rearm_capture_if_epoch(pre_rearm_epoch) {
+            return Err("capture pause superseded by newer panic".to_string());
+        }
         let mut extras = state
             .extras
             .lock()
@@ -760,7 +806,7 @@ pub fn execute_resume_capture(
             &fsm,
             state.os_input_permission_ready(),
             &extras,
-            false,
+            state.is_capture_paused(),
         )
     };
     if let Some(handle) = app {
@@ -819,7 +865,7 @@ async fn set_ai_mode(
             &fsm,
             state.os_input_permission_ready(),
             &extras,
-            state.capture_paused_on_panic.load(Ordering::Acquire),
+            state.is_capture_paused(),
         )
     };
 
@@ -939,7 +985,17 @@ pub async fn execute_trigger_capture(
                 .lock()
                 .map_err(|_| "SessionFsm lock poisoned".to_string())?;
             if state.inference_turn_id.load(Ordering::SeqCst) != turn_id {
-                return state.snapshot().map_err(|e| e.to_string());
+                let extras = state
+                    .extras
+                    .lock()
+                    .map_err(|_| "SessionExtras lock poisoned".to_string())?;
+                return Ok(snapshot_from_fsm(
+                    &state.session_id,
+                    &fsm,
+                    state.os_input_permission_ready(),
+                    &extras,
+                    state.is_capture_paused(),
+                ));
             }
             let _ = fsm.apply(FsmEvent::InferenceFailedSchema, None);
             let _ = fsm.apply(
@@ -959,7 +1015,7 @@ pub async fn execute_trigger_capture(
                 &fsm,
                 state.os_input_permission_ready(),
                 &extras,
-                state.capture_paused_on_panic.load(Ordering::Acquire),
+                state.is_capture_paused(),
             )
         };
         if let Some(handle) = app {
@@ -1016,7 +1072,7 @@ pub async fn execute_trigger_capture(
                 &fsm,
                 state.os_input_permission_ready(),
                 &extras,
-                state.capture_paused_on_panic.load(Ordering::Acquire),
+                state.is_capture_paused(),
             ));
         }
         let mut extras = state
@@ -1040,7 +1096,7 @@ pub async fn execute_trigger_capture(
                         &fsm,
                         state.os_input_permission_ready(),
                         &extras,
-                        state.capture_paused_on_panic.load(Ordering::Acquire),
+                        state.is_capture_paused(),
                     ),
                     Some(suggestion),
                 )
@@ -1063,7 +1119,7 @@ pub async fn execute_trigger_capture(
                         &fsm,
                         state.os_input_permission_ready(),
                         &extras,
-                        state.capture_paused_on_panic.load(Ordering::Acquire),
+                        state.is_capture_paused(),
                     ),
                     None,
                 )
@@ -1189,8 +1245,9 @@ fn update_overlay_interactive_rects(rects: Vec<InteractiveRect>) -> Result<(), S
     Ok(())
 }
 
-/// Ingests one media tick synchronously under `media` lock, discarding stale-generation
-/// or inactive-capture ticks before they can refill purged buffers, and emits A/V status.
+/// Ingests one media tick synchronously, acquiring `fsm` before `media` (matching manual
+/// capture and VAD failure cleanup), discarding stale-generation or inactive-capture ticks
+/// before they can refill purged buffers, and emits A/V status.
 pub fn ingest_media_tick_sync(
     state: &Arc<AppState>,
     frame: Option<core_domain::buffers::VideoFrame>,
@@ -1199,18 +1256,33 @@ pub fn ingest_media_tick_sync(
     app: Option<&tauri::AppHandle>,
 ) -> Result<Option<crate::pipeline::MediaIngestOutcome>, DomainError> {
     let now_ms = state.clock.now_ms();
-    let outcome = {
+    let outcome = if let Some(gen_expected) = expected_gen {
+        let fsm = state
+            .fsm
+            .lock()
+            .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
+        if !fsm.capture_consent_granted()
+            || matches!(fsm.state(), FsmState::ContainmentAborting { .. })
+            || state.is_capture_paused()
+            || state.capture_generation.load(Ordering::SeqCst) != gen_expected
+        {
+            return Ok(None);
+        }
         let mut media = state
             .media
             .lock()
             .map_err(|_| DomainError::PortError("MediaPipelineState lock poisoned".to_string()))?;
-        if let Some(gen_expected) = expected_gen {
-            if state.capture_generation.load(Ordering::SeqCst) != gen_expected
-                || !state.is_capture_active()
-            {
-                return Ok(None);
-            }
+        if state.is_capture_paused()
+            || state.capture_generation.load(Ordering::SeqCst) != gen_expected
+        {
+            return Ok(None);
         }
+        ingest_media_step(&mut media, frame, pcm_samples, now_ms)
+    } else {
+        let mut media = state
+            .media
+            .lock()
+            .map_err(|_| DomainError::PortError("MediaPipelineState lock poisoned".to_string()))?;
         ingest_media_step(&mut media, frame, pcm_samples, now_ms)
     };
 
@@ -1244,6 +1316,9 @@ pub async fn process_media_tick(
                 clock: &state.clock,
                 turn_counter: &state.inference_turn_id,
                 session_id: &state.session_id,
+                capture_generation: Some(&state.capture_generation),
+                expected_capture_generation: None,
+                capture_pause_state: Some(&state.capture_pause_state),
             },
             &trace_id,
             &utterance,
@@ -1319,6 +1394,9 @@ fn spawn_media_capture_producer(
                             clock: &worker_state.clock,
                             turn_counter: &worker_state.inference_turn_id,
                             session_id: &worker_state.session_id,
+                            capture_generation: Some(&worker_state.capture_generation),
+                            expected_capture_generation: Some(item_gen),
+                            capture_pause_state: Some(&worker_state.capture_pause_state),
                         },
                         &trace_id,
                         &pcm_samples,
@@ -2292,5 +2370,113 @@ mod tests {
         assert_eq!(revoked.state, "Idle");
         assert_eq!(revoked.buffers_purged, Some(false));
         assert!(revoked.cleanup_error.is_some());
+    }
+
+    #[test]
+    fn resume_capture_cannot_clear_pause_from_newer_panic() {
+        let state = test_app_state("http://127.0.0.1:11434");
+        execute_grant_capture_consent(&state, true, None).expect("grant consent");
+
+        // First panic pauses capture at epoch 1.
+        let abort1 = state.execute_panic_abort().expect("first panic");
+        assert!(abort1.snapshot.capture_paused);
+        let stale_epoch = state.capture_pause_epoch();
+
+        // Simulate a newer panic occurring before resume completes its re-arm.
+        state.pause_capture_on_panic();
+        assert!(!state.rearm_capture_if_epoch(stale_epoch));
+        assert!(state.is_capture_paused());
+        assert!(!state.is_capture_active());
+    }
+
+    #[test]
+    fn ingest_media_tick_sync_drops_stale_generation_and_paused_ticks() {
+        let state = test_app_state("http://127.0.0.1:11434");
+        execute_grant_capture_consent(&state, true, None).expect("grant consent");
+        let active_gen = state.capture_generation.load(Ordering::SeqCst);
+
+        // Stale generation is discarded without inserting samples.
+        let res_stale = ingest_media_tick_sync(&state, None, &[100, -100], Some(active_gen + 1), None)
+            .expect("ingest stale");
+        assert!(res_stale.is_none());
+
+        // Valid generation succeeds while active.
+        let res_ok = ingest_media_tick_sync(&state, None, &[100, -100], Some(active_gen), None)
+            .expect("ingest valid");
+        assert!(res_ok.is_some());
+
+        // After panic abort, old generation is rejected.
+        state.execute_panic_abort().expect("panic");
+        let res_after_panic =
+            ingest_media_tick_sync(&state, None, &[100, -100], Some(active_gen), None)
+                .expect("ingest after panic");
+        assert!(res_after_panic.is_none());
+    }
+
+    #[tokio::test]
+    async fn vad_inference_cycle_rejects_stale_capture_generation_and_paused_capture() {
+        let state = test_app_state("http://127.0.0.1:11434");
+        execute_grant_capture_consent(&state, true, None).expect("grant consent");
+        let stale_gen = state.capture_generation.load(Ordering::SeqCst);
+        let turn_before = state.inference_turn_id.load(Ordering::SeqCst);
+
+        // Withdraw and re-grant consent, advancing capture_generation.
+        execute_grant_capture_consent(&state, false, None).expect("withdraw");
+        execute_grant_capture_consent(&state, true, None).expect("re-grant");
+
+        let outcome = run_vad_inference_cycle_with_turn(
+            VadInferenceContext {
+                fsm_lock: &state.fsm,
+                media_lock: &state.media,
+                ai_router: &state.ai_router,
+                clock: &state.clock,
+                turn_counter: &state.inference_turn_id,
+                session_id: &state.session_id,
+                capture_generation: Some(&state.capture_generation),
+                expected_capture_generation: Some(stale_gen),
+                capture_pause_state: Some(&state.capture_pause_state),
+            },
+            "trace-stale-gen",
+            &[1_000; 320],
+        )
+        .await
+        .expect("vad cycle");
+
+        assert!(matches!(
+            outcome,
+            crate::pipeline::VadInferenceOutcome::Skipped("capture_invalidated")
+        ));
+        assert_eq!(
+            state.inference_turn_id.load(Ordering::SeqCst),
+            turn_before,
+            "stale audio must not allocate a fresh turn_id"
+        );
+
+        // Also verify paused capture is rejected even with current generation.
+        let current_gen = state.capture_generation.load(Ordering::SeqCst);
+        state.pause_capture_on_panic();
+        let outcome_paused = run_vad_inference_cycle_with_turn(
+            VadInferenceContext {
+                fsm_lock: &state.fsm,
+                media_lock: &state.media,
+                ai_router: &state.ai_router,
+                clock: &state.clock,
+                turn_counter: &state.inference_turn_id,
+                session_id: &state.session_id,
+                capture_generation: Some(&state.capture_generation),
+                expected_capture_generation: Some(current_gen),
+                capture_pause_state: Some(&state.capture_pause_state),
+            },
+            "trace-paused",
+            &[1_000; 320],
+        )
+        .await
+        .expect("vad cycle paused");
+
+        assert!(matches!(
+            outcome_paused,
+            crate::pipeline::VadInferenceOutcome::Skipped("capture_invalidated")
+        ));
+        assert_eq!(state.inference_turn_id.load(Ordering::SeqCst), turn_before);
     }
 }
