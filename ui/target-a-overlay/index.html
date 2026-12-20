@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bulaba Target A Overlay</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        color: #f4f6fb;
+      }
+      .overlay-root {
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .interactive-panel {
+        background: rgba(15, 23, 42, 0.88);
+        border: 1px solid rgba(148, 163, 184, 0.35);
+        border-radius: 10px;
+        padding: 10px 12px;
+      }
+      button {
+        cursor: pointer;
+        border-radius: 6px;
+        border: 1px solid rgba(148, 163, 184, 0.4);
+        background: #1e293b;
+        color: #f8fafc;
+        padding: 6px 10px;
+        font-size: 12px;
+      }
+      button.panic {
+        background: #991b1b;
+        border-color: #ef4444;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="overlay-root" class="overlay-root"></main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

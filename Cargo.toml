@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-domain",
+    "crates/ai-router",
+    "crates/adapters-windows",
+    "crates/adapters-hardware-tap",
+    "crates/build-target-a",
+    "crates/build-target-b",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Bulaba Contributors"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+proptest = "1.5"

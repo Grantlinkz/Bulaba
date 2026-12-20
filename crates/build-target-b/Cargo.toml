@@ -1,0 +1,25 @@
+[package]
+name = "build-target-b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Build Target B: Read-Only Companion host (Tauri v2, zero InputPort, zero auto-execution)"
+
+[dependencies]
+core-domain = { path = "../core-domain" }
+ai-router = { path = "../ai-router" }
+adapters-hardware-tap = { path = "../adapters-hardware-tap" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tauri = { version = "2", features = [] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+axum = { version = "0.7", features = ["multipart"] }
