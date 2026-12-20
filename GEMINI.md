@@ -7,6 +7,7 @@ Before planning, editing, or reviewing any code in this repository, you MUST rea
 - **[`.ai/architecture.md`](.ai/architecture.md)** — Hexagonal 4-layer architecture mapped to the 5 production backend layers, Cargo workspace layout, and compile-time isolation boundaries.
 - **[`.ai/doc-api.md`](.ai/doc-api.md)** — Authoritative Doc API & OpenAPI 3.1 contracts, fail-closed JSON schemas, core-domain port traits, Tauri IPC commands/events, and metrics.
 - **[`.ai/code-standards.md`](.ai/code-standards.md)** — Rust / Tauri v2 / TypeScript coding conventions, deterministic FSM, monotonic clock, bounded media buffers, and error handling.
+- **[`.ai/ui-context.md`](.ai/ui-context.md)** — Dark-only UI design tokens, Target A click-through overlay vs. Target B read-only companion UI architecture, and shared vanilla TypeScript components.
 - **[`.ai/security.md`](.ai/security.md)** — Threat model, compile-time `InputPort` exclusion (`verify-binary-symbols.sh`), `Presenting.Auto` capability tokens, `< 50 ms` panic abort, OS Keychain secrets, and secured logging.
 - **[`.ai/ai-workflow-rules.md`](.ai/ai-workflow-rules.md)** — Spec-driven development workflow, human-in-the-loop guards, and pre-commit verification checklist.
 - **[`.ai/progress-tracker.md`](.ai/progress-tracker.md)** — Risk-adjusted 6-week implementation roadmap, ADRs (ADR-001 to ADR-005), and operational runbooks.

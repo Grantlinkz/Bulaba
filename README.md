@@ -116,4 +116,4 @@ cargo build -p build-target-b --release
 
 - [Architecture Overview](architecture.md) & [Detailed Blueprint](docs/architecture-blueprint.md)
 - [Requirements](docs/requirements.md) | [Trade-Offs](docs/trade-offs.md) | [Benchmarks](docs/benchmarks.md) | [Threat Model & Privacy](docs/threat-model-privacy.md)
-- [Authoritative Doc API & IPC Contracts](.ai/doc-api.md) | [OpenAPI 3.1 Spec](api/openapi/openapi.yaml)
+- [Authoritative Doc API & IPC Contracts](.ai/doc-api.md) | [OpenAPI 3.1 Spec](api/openapi/openapi.yaml) | [UI Context & Design Tokens](.ai/ui-context.md)
