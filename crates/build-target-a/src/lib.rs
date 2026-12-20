@@ -1256,33 +1256,34 @@ pub fn ingest_media_tick_sync(
     app: Option<&tauri::AppHandle>,
 ) -> Result<Option<crate::pipeline::MediaIngestOutcome>, DomainError> {
     let now_ms = state.clock.now_ms();
-    let outcome = if let Some(gen_expected) = expected_gen {
-        let fsm = state
-            .fsm
-            .lock()
-            .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
-        if !fsm.capture_consent_granted()
-            || matches!(fsm.state(), FsmState::ContainmentAborting { .. })
-            || state.is_capture_paused()
-            || state.capture_generation.load(Ordering::SeqCst) != gen_expected
-        {
-            return Ok(None);
-        }
-        let mut media = state.media.lock().map_err(|_| {
-            DomainError::PortError("MediaPipelineState lock poisoned".to_string())
-        })?;
-        if state.is_capture_paused()
-            || state.capture_generation.load(Ordering::SeqCst) != gen_expected
-        {
-            return Ok(None);
-        }
-        ingest_media_step(&mut media, frame, pcm_samples, now_ms)
-    } else {
-        let mut media = state.media.lock().map_err(|_| {
-            DomainError::PortError("MediaPipelineState lock poisoned".to_string())
-        })?;
-        ingest_media_step(&mut media, frame, pcm_samples, now_ms)
-    };
+    let outcome =
+        if let Some(gen_expected) = expected_gen {
+            let fsm = state
+                .fsm
+                .lock()
+                .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
+            if !fsm.capture_consent_granted()
+                || matches!(fsm.state(), FsmState::ContainmentAborting { .. })
+                || state.is_capture_paused()
+                || state.capture_generation.load(Ordering::SeqCst) != gen_expected
+            {
+                return Ok(None);
+            }
+            let mut media = state.media.lock().map_err(|_| {
+                DomainError::PortError("MediaPipelineState lock poisoned".to_string())
+            })?;
+            if state.is_capture_paused()
+                || state.capture_generation.load(Ordering::SeqCst) != gen_expected
+            {
+                return Ok(None);
+            }
+            ingest_media_step(&mut media, frame, pcm_samples, now_ms)
+        } else {
+            let mut media = state.media.lock().map_err(|_| {
+                DomainError::PortError("MediaPipelineState lock poisoned".to_string())
+            })?;
+            ingest_media_step(&mut media, frame, pcm_samples, now_ms)
+        };
 
     if let Some(handle) = app {
         let _ = handle.emit(EVENT_MEDIA_AV_SYNC_STATUS, &outcome.sync_event);
