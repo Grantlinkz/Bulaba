@@ -6,7 +6,6 @@ use core_domain::ports::AssistantSuggestion;
 use core_domain::DomainError;
 use futures_util::StreamExt;
 use reqwest::{multipart, Client, StatusCode};
-use tokio::sync::watch;
 
 use crate::contract::{
     encode_pcm16_mono_wav, extract_suggestion_from_response,
@@ -15,6 +14,7 @@ use crate::contract::{
     ProviderChatCompletionResponse, ReadyResponse, SseEvent,
 };
 use crate::security::{redact_pii_and_secrets, validate_loopback_url};
+use crate::CancelToken;
 
 /// Configuration for localhost-bound Local Mode inference & STT.
 #[derive(Debug, Clone)]
@@ -141,9 +141,9 @@ impl LocalClient {
         idempotency_key: &str,
         request_id: &str,
         bearer_token: Option<&str>,
-        mut cancel_rx: watch::Receiver<bool>,
+        mut cancel: CancelToken,
     ) -> Result<AssistantSuggestion, DomainError> {
-        if *cancel_rx.borrow() {
+        if cancel.is_cancelled() {
             return Err(DomainError::PortError(
                 "local inference cancelled before dispatch".to_string(),
             ));
@@ -174,7 +174,7 @@ impl LocalClient {
         );
 
         let resp = tokio::select! {
-            _ = cancel_rx.changed() => {
+            _ = cancel.cancelled() => {
                 return Err(DomainError::PortError("local inference cancelled".to_string()));
             }
             res = builder.send() => {
@@ -184,13 +184,13 @@ impl LocalClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_http_error_with_cancel(status, resp, cancel_rx).await);
+            return Err(map_http_error_with_cancel(status, resp, cancel).await);
         }
 
         if is_streaming {
-            accumulate_sse_suggestion(resp, cancel_rx).await
+            accumulate_sse_suggestion(resp, cancel).await
         } else {
-            let body = read_body_bytes_with_cancel(resp, cancel_rx, "local completion").await?;
+            let body = read_body_bytes_with_cancel(resp, cancel, "local completion").await?;
             let parsed: ProviderChatCompletionResponse =
                 serde_json::from_slice(&body).map_err(|err| {
                     DomainError::SchemaValidation(format!("invalid local completion JSON: {err}"))
@@ -208,7 +208,13 @@ impl LocalClient {
         idempotency_key: &str,
         request_id: &str,
         bearer_token: Option<&str>,
+        mut cancel: CancelToken,
     ) -> Result<AudioTranscriptionResponse, DomainError> {
+        if cancel.is_cancelled() {
+            return Err(DomainError::PortError(
+                "local STT cancelled before dispatch".to_string(),
+            ));
+        }
         let url = self.endpoint("/v1/audio/transcriptions")?;
         let wav_bytes = encode_pcm16_mono_wav(pcm_bytes, 16_000)?;
         let file_part = multipart::Part::bytes(wav_bytes)
@@ -246,36 +252,40 @@ impl LocalClient {
             "dispatching local audio transcription"
         );
 
-        let resp = builder
-            .send()
-            .await
-            .map_err(|err| DomainError::PortError(format!("local STT request failed: {err}")))?;
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(DomainError::PortError("local STT cancelled".to_string()));
+            }
+            res = builder.send() => {
+                res.map_err(|err| DomainError::PortError(format!("local STT request failed: {err}")))?
+            }
+        };
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_http_error(status, resp).await);
+            return Err(map_http_error_with_cancel(status, resp, cancel).await);
         }
 
-        let parsed: ProviderAudioTranscriptionResponse = resp.json().await.map_err(|err| {
-            DomainError::SchemaValidation(format!("invalid local STT JSON: {err}"))
-        })?;
+        let body = read_body_bytes_with_cancel(resp, cancel, "local STT").await?;
+        let parsed: ProviderAudioTranscriptionResponse = serde_json::from_slice(&body)
+            .map_err(|err| DomainError::SchemaValidation(format!("invalid local STT JSON: {err}")))?;
         Ok(parsed.into_contract(request_id, pcm_bytes.len()))
     }
 }
 
 pub(crate) async fn read_body_bytes_with_cancel(
     resp: reqwest::Response,
-    mut cancel_rx: watch::Receiver<bool>,
+    mut cancel: CancelToken,
     context: &str,
 ) -> Result<Vec<u8>, DomainError> {
-    if *cancel_rx.borrow() {
+    if cancel.is_cancelled() {
         return Err(DomainError::PortError(format!(
             "{context} cancelled before reading response body"
         )));
     }
 
     let bytes = tokio::select! {
-        _ = cancel_rx.changed() => {
+        _ = cancel.cancelled() => {
             return Err(DomainError::PortError(format!(
                 "{context} cancelled while reading response body"
             )));
@@ -285,7 +295,7 @@ pub(crate) async fn read_body_bytes_with_cancel(
         }
     };
 
-    if *cancel_rx.borrow() {
+    if cancel.is_cancelled() {
         return Err(DomainError::PortError(format!("{context} cancelled")));
     }
 
@@ -317,7 +327,7 @@ fn validate_sse_chunk_line_limits(
 
 pub(crate) async fn accumulate_sse_suggestion(
     resp: reqwest::Response,
-    mut cancel_rx: watch::Receiver<bool>,
+    mut cancel: CancelToken,
 ) -> Result<AssistantSuggestion, DomainError> {
     let mut stream = resp.bytes_stream();
     let mut byte_buf: Vec<u8> = Vec::new();
@@ -325,14 +335,14 @@ pub(crate) async fn accumulate_sse_suggestion(
     let mut saw_done = false;
 
     loop {
-        if *cancel_rx.borrow() {
+        if cancel.is_cancelled() {
             return Err(DomainError::PortError(
                 "streaming inference cancelled".to_string(),
             ));
         }
 
         let chunk_opt = tokio::select! {
-            _ = cancel_rx.changed() => {
+            _ = cancel.cancelled() => {
                 return Err(DomainError::PortError("streaming inference cancelled".to_string()));
             }
             next = stream.next() => next,
@@ -375,7 +385,7 @@ pub(crate) async fn accumulate_sse_suggestion(
         }
     }
 
-    if *cancel_rx.borrow() {
+    if cancel.is_cancelled() {
         return Err(DomainError::PortError(
             "streaming inference cancelled".to_string(),
         ));
@@ -402,20 +412,15 @@ pub(crate) async fn accumulate_sse_suggestion(
 pub(crate) async fn map_http_error_with_cancel(
     status: StatusCode,
     resp: reqwest::Response,
-    cancel_rx: watch::Receiver<bool>,
+    cancel: CancelToken,
 ) -> DomainError {
-    match read_body_bytes_with_cancel(resp, cancel_rx, "HTTP error response").await {
+    match read_body_bytes_with_cancel(resp, cancel, "HTTP error response").await {
         Ok(bytes) => {
             let body_text = String::from_utf8_lossy(&bytes).into_owned();
             map_http_error_body(status, &body_text)
         }
         Err(cancel_err) => cancel_err,
     }
-}
-
-pub(crate) async fn map_http_error(status: StatusCode, resp: reqwest::Response) -> DomainError {
-    let body_text = resp.text().await.unwrap_or_default();
-    map_http_error_body(status, &body_text)
 }
 
 fn map_http_error_body(status: StatusCode, body_text: &str) -> DomainError {

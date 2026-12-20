@@ -11,7 +11,6 @@ use std::time::Duration;
 use core_domain::ports::AssistantSuggestion;
 use core_domain::DomainError;
 use reqwest::{multipart, Client};
-use tokio::sync::watch;
 
 use crate::contract::{
     encode_pcm16_mono_wav, extract_suggestion_from_response, AudioTranscriptionResponse,
@@ -19,11 +18,10 @@ use crate::contract::{
     ReadyResponse,
 };
 use crate::local::{
-    accumulate_sse_suggestion, map_http_error, map_http_error_with_cancel,
-    read_body_bytes_with_cancel,
+    accumulate_sse_suggestion, map_http_error_with_cancel, read_body_bytes_with_cancel,
 };
 use crate::security::validate_cloud_url;
-use crate::CredentialProvider;
+use crate::{CancelToken, CredentialProvider};
 
 /// Supported Cloud Mode provider adapters behind the OpenAI-compatible router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,13 +205,13 @@ impl CloudClient {
         request: &ChatCompletionRequest,
         idempotency_key: &str,
         request_id: &str,
-        mut cancel_rx: watch::Receiver<bool>,
+        mut cancel: CancelToken,
     ) -> Result<AssistantSuggestion, DomainError> {
         if !consent_confirmed {
             return Err(DomainError::CloudConsentRequired);
         }
 
-        if *cancel_rx.borrow() {
+        if cancel.is_cancelled() {
             return Err(DomainError::PortError(
                 "cloud inference cancelled before dispatch".to_string(),
             ));
@@ -252,7 +250,7 @@ impl CloudClient {
             .json(request);
 
         let resp = tokio::select! {
-            _ = cancel_rx.changed() => {
+            _ = cancel.cancelled() => {
                 return Err(DomainError::PortError("cloud inference cancelled".to_string()));
             }
             res = builder.send() => {
@@ -262,13 +260,13 @@ impl CloudClient {
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_http_error_with_cancel(status, resp, cancel_rx).await);
+            return Err(map_http_error_with_cancel(status, resp, cancel).await);
         }
 
         if is_streaming {
-            accumulate_sse_suggestion(resp, cancel_rx).await
+            accumulate_sse_suggestion(resp, cancel).await
         } else {
-            let body = read_body_bytes_with_cancel(resp, cancel_rx, "cloud completion").await?;
+            let body = read_body_bytes_with_cancel(resp, cancel, "cloud completion").await?;
             let parsed: ProviderChatCompletionResponse =
                 serde_json::from_slice(&body).map_err(|err| {
                     DomainError::SchemaValidation(format!("invalid cloud completion JSON: {err}"))
@@ -287,9 +285,16 @@ impl CloudClient {
         language: Option<&str>,
         idempotency_key: &str,
         request_id: &str,
+        mut cancel: CancelToken,
     ) -> Result<AudioTranscriptionResponse, DomainError> {
         if !consent_confirmed {
             return Err(DomainError::CloudConsentRequired);
+        }
+
+        if cancel.is_cancelled() {
+            return Err(DomainError::PortError(
+                "cloud STT cancelled before dispatch".to_string(),
+            ));
         }
 
         let secret = credentials
@@ -328,26 +333,32 @@ impl CloudClient {
             "dispatching consented cloud audio transcription"
         );
 
-        let resp = self
+        let builder = self
             .http
             .post(url)
             .timeout(self.config.request_timeout)
             .bearer_auth(secret)
             .header("Idempotency-Key", idempotency_key)
             .header("X-Request-Id", request_id)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|err| DomainError::PortError(format!("cloud STT request failed: {err}")))?;
+            .multipart(form);
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(DomainError::PortError("cloud STT cancelled".to_string()));
+            }
+            res = builder.send() => {
+                res.map_err(|err| DomainError::PortError(format!("cloud STT request failed: {err}")))?
+            }
+        };
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(map_http_error(status, resp).await);
+            return Err(map_http_error_with_cancel(status, resp, cancel).await);
         }
 
-        let parsed: ProviderAudioTranscriptionResponse = resp.json().await.map_err(|err| {
-            DomainError::SchemaValidation(format!("invalid cloud STT JSON: {err}"))
-        })?;
+        let body = read_body_bytes_with_cancel(resp, cancel, "cloud STT").await?;
+        let parsed: ProviderAudioTranscriptionResponse = serde_json::from_slice(&body)
+            .map_err(|err| DomainError::SchemaValidation(format!("invalid cloud STT JSON: {err}")))?;
         Ok(parsed.into_contract(request_id, pcm_bytes.len()))
     }
 }

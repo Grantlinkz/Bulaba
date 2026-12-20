@@ -110,6 +110,19 @@ impl VadDetector {
         self.pre_roll_samples.clear();
     }
 
+    /// Extracts any currently buffered active-speech or pre-roll PCM samples and resets VAD.
+    pub fn take_active_utterance(&mut self) -> Vec<i16> {
+        let pcm = if !self.utterance_samples.is_empty() {
+            std::mem::take(&mut self.utterance_samples)
+        } else if !self.pre_roll_samples.is_empty() {
+            std::mem::take(&mut self.pre_roll_samples)
+        } else {
+            Vec::new()
+        };
+        self.reset();
+        pcm
+    }
+
     /// Resets VAD cleanly when an [`AudioGapMarker`] is observed from [`AudioFifoBuffer`].
     pub fn handle_gap_marker(&mut self, marker: AudioGapMarker) -> VadEvent {
         self.reset();

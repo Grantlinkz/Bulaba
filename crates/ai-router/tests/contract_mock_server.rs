@@ -434,13 +434,11 @@ async fn auto_action_respects_compile_time_feature_gate() {
     let router = AiRouter::new(config, Arc::new(NullCredentialProvider)).expect("router init");
     let res = router.infer_async(&sample_request(AiMode::Local)).await;
 
-    #[cfg(not(feature = "profile-a-auto-capable"))]
-    assert!(matches!(res, Err(DomainError::AutoCapabilityDisabled)));
-
-    #[cfg(feature = "profile-a-auto-capable")]
-    {
+    if core_domain::ports::AUTO_CAPABILITY_ENABLED {
         let sug = res.expect("profile-a-auto-capable allows auto_action");
         assert_eq!(sug.mode, PresentationMode::AutoAction);
+    } else {
+        assert!(matches!(res, Err(DomainError::AutoCapabilityDisabled)));
     }
 }
 

@@ -346,8 +346,11 @@ impl From<BatchDispatchError> for DomainError {
 pub struct StatefulBatchDispatcher {
     pending_chunks: VecDeque<String>,
     dispatched_chars: usize,
+    #[cfg_attr(not(feature = "profile-a-auto-capable"), allow(dead_code))]
     target_hwnd: Option<u64>,
+    #[cfg_attr(not(feature = "profile-a-auto-capable"), allow(dead_code))]
     bound_gate_id: u64,
+    #[cfg_attr(not(feature = "profile-a-auto-capable"), allow(dead_code))]
     bound_generation: u64,
     terminal_abort: Option<BatchDispatchError>,
 }

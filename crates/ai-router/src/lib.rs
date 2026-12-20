@@ -144,13 +144,37 @@ impl AiRouterConfig {
     }
 }
 
+/// Generation-scoped cancellation token for an AI turn (covering STT -> chat -> streaming).
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    rx: watch::Receiver<u64>,
+    expected_gen: u64,
+}
+
+impl CancelToken {
+    /// Returns `true` if `cancel_in_flight()` was called since this token was created.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow() != self.expected_gen
+    }
+
+    /// Resolves when `cancel_in_flight()` invalidates this token's generation.
+    pub async fn cancelled(&mut self) {
+        while *self.rx.borrow() == self.expected_gen {
+            if self.rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 /// OpenAI-compatible AI Router implementing [`InferencePort`].
 pub struct AiRouter {
     config: AiRouterConfig,
     local: LocalClient,
     cloud: Option<CloudClient>,
     credentials: Arc<dyn CredentialProvider>,
-    cancel_tx: watch::Sender<bool>,
+    cancel_tx: watch::Sender<u64>,
     runtime: Option<Runtime>,
 }
 
@@ -191,7 +215,7 @@ impl AiRouter {
                 DomainError::PortError(format!("failed to build ai-router runtime: {err}"))
             })?;
 
-        let (cancel_tx, _) = watch::channel(false);
+        let (cancel_tx, _) = watch::channel(0u64);
 
         Ok(Self {
             config,
@@ -209,15 +233,21 @@ impl AiRouter {
         self.cloud.is_some()
     }
 
-    /// Cancels any in-flight inference requests (used on `panic_abort`).
-    pub fn cancel_in_flight(&self) {
-        let _ = self.cancel_tx.send(true);
+    /// Captures a turn-scoped cancellation token covering STT through chat completion.
+    #[must_use]
+    pub fn begin_turn_cancellation(&self) -> CancelToken {
+        let rx = self.cancel_tx.subscribe();
+        let expected_gen = *rx.borrow();
+        CancelToken { rx, expected_gen }
     }
 
-    /// Clears the cancellation flag before starting a fresh inference turn.
-    pub fn reset_cancellation(&self) {
-        let _ = self.cancel_tx.send(false);
+    /// Cancels any in-flight inference/STT turns (used on `panic_abort` and consent withdrawal).
+    pub fn cancel_in_flight(&self) {
+        self.cancel_tx.send_modify(|g| *g = g.wrapping_add(1));
     }
+
+    /// Retained for API compatibility; turn-scoped [`CancelToken`]s are generation-based.
+    pub fn reset_cancellation(&self) {}
 
     /// Updates explicit operator Cloud Mode consent at runtime.
     pub fn set_cloud_consent(&mut self, confirmed: bool) {
@@ -250,8 +280,21 @@ impl AiRouter {
         &self,
         request: &InferenceRequest,
     ) -> Result<AssistantSuggestion, DomainError> {
-        self.reset_cancellation();
-        let cancel_rx = self.cancel_tx.subscribe();
+        let cancel = self.begin_turn_cancellation();
+        self.infer_async_cancellable(request, cancel).await
+    }
+
+    /// Executes async inference bound to an existing turn-scoped [`CancelToken`].
+    pub async fn infer_async_cancellable(
+        &self,
+        request: &InferenceRequest,
+        cancel: CancelToken,
+    ) -> Result<AssistantSuggestion, DomainError> {
+        if cancel.is_cancelled() {
+            return Err(DomainError::PortError(
+                "inference cancelled before dispatch".to_string(),
+            ));
+        }
         let idempotency_key = format!("{}:{}", request.session_id, request.trace_id);
 
         match request.route.ai_mode {
@@ -269,7 +312,7 @@ impl AiRouter {
                         &idempotency_key,
                         &request.trace_id,
                         bearer.as_deref(),
-                        cancel_rx.clone(),
+                        cancel.clone(),
                     )
                     .await;
 
@@ -302,7 +345,7 @@ impl AiRouter {
                                         &cloud_req,
                                         &idempotency_key,
                                         &request.trace_id,
-                                        cancel_rx,
+                                        cancel,
                                     )
                                     .await?;
                                 return enforce_talking_points_cap(
@@ -330,7 +373,7 @@ impl AiRouter {
                         &cloud_req,
                         &idempotency_key,
                         &request.trace_id,
-                        cancel_rx,
+                        cancel,
                     )
                     .await?;
                 enforce_talking_points_cap(suggestion, request.route.max_talking_points)
@@ -347,6 +390,33 @@ impl AiRouter {
         idempotency_key: &str,
         request_id: &str,
     ) -> Result<AudioTranscriptionResponse, DomainError> {
+        let cancel = self.begin_turn_cancellation();
+        self.transcribe_audio_cancellable(
+            mode,
+            pcm_bytes,
+            language,
+            idempotency_key,
+            request_id,
+            cancel,
+        )
+        .await
+    }
+
+    /// Transcribes 16 kHz mono PCM audio bound to a turn-scoped [`CancelToken`].
+    pub async fn transcribe_audio_cancellable(
+        &self,
+        mode: AiMode,
+        pcm_bytes: &[u8],
+        language: Option<&str>,
+        idempotency_key: &str,
+        request_id: &str,
+        cancel: CancelToken,
+    ) -> Result<AudioTranscriptionResponse, DomainError> {
+        if cancel.is_cancelled() {
+            return Err(DomainError::PortError(
+                "STT cancelled before dispatch".to_string(),
+            ));
+        }
         match mode {
             AiMode::Local => {
                 let bearer = match &self.local.config().bearer_token_key {
@@ -360,6 +430,7 @@ impl AiRouter {
                         idempotency_key,
                         request_id,
                         bearer.as_deref(),
+                        cancel,
                     )
                     .await
             }
@@ -378,6 +449,7 @@ impl AiRouter {
                         language,
                         idempotency_key,
                         request_id,
+                        cancel,
                     )
                     .await
             }

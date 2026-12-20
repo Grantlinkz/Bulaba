@@ -151,6 +151,9 @@ impl AssistantSuggestion {
     }
 }
 
+/// Compile-time flag indicating whether `profile-a-auto-capable` is enabled in `core-domain`.
+pub const AUTO_CAPABILITY_ENABLED: bool = cfg!(feature = "profile-a-auto-capable");
+
 /// Request metadata passed to [`InferencePort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferenceRequest {
