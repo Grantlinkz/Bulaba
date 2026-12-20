@@ -812,8 +812,8 @@ mod tests {
         }));
 
         let mut uac_backend = SyntheticUacBackend::new(vec![400; 320]);
-        uac_backend.push_chunk(vec![400; AUDIO_FIFO_CAPACITY_SAMPLES]);
-        uac_backend.push_chunk(vec![400; 640]);
+        uac_backend.push_chunk(vec![400; 320]);
+        uac_backend.push_chunk(vec![400; AUDIO_FIFO_CAPACITY_SAMPLES + 320]);
 
         let mut screen = HardwareTapScreenAdapter::new(uvc_backend);
         let mut audio = HardwareTapAudioAdapter::new(uac_backend);
