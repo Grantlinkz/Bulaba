@@ -34,6 +34,9 @@ export interface SessionStateSnapshot {
   os_input_permission_ready: boolean;
   abort_reason: string | null;
   revision?: number;
+  capture_paused?: boolean;
+  buffers_purged?: boolean;
+  cleanup_error?: string;
 }
 
 export interface FsmStateChangedEvent {

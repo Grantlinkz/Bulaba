@@ -29,8 +29,8 @@ use tauri::{Emitter, Manager};
 use tokio::sync::RwLock;
 
 use crate::pipeline::{
-    ingest_media_step, run_vad_inference_cycle, AvSyncStatusEvent, MediaPipelineState,
-    StdMonotonicClock, VadInferenceOutcome,
+    ingest_media_step, run_vad_inference_cycle_with_turn, AvSyncStatusEvent, MediaPipelineState,
+    StdMonotonicClock, VadInferenceContext, VadInferenceOutcome,
 };
 use crate::token::{HmacCapabilityAuthority, DEFAULT_CAPABILITY_TTL_MS};
 
@@ -51,6 +51,12 @@ pub struct SessionStateSnapshot {
     pub abort_reason: Option<String>,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default)]
+    pub capture_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffers_purged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
 }
 
 /// Payload emitted on `fsm://state-changed`.
@@ -100,6 +106,8 @@ pub struct AppState {
     panic_hotkey_registered: AtomicBool,
     capture_paused_on_panic: AtomicBool,
     capability_ttl_ms: u64,
+    pub inference_turn_id: AtomicU64,
+    pub capture_generation: AtomicU64,
     trace_counter: AtomicU64,
 }
 
@@ -176,6 +184,8 @@ impl AppState {
             capture_paused_on_panic: AtomicBool::new(false),
             capability_ttl_ms,
             session_id,
+            inference_turn_id: AtomicU64::new(0),
+            capture_generation: AtomicU64::new(0),
             trace_counter: AtomicU64::new(1),
         })
     }
@@ -234,11 +244,13 @@ impl AppState {
             &fsm,
             self.os_input_permission_ready(),
             &extras,
+            self.capture_paused_on_panic.load(Ordering::Acquire),
         ))
     }
 
     /// Purges all ephemeral media buffers and cancels any in-flight AI request.
     pub fn purge_ephemeral_media(&self) -> Result<(), String> {
+        self.inference_turn_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(router) = self.ai_router.try_read() {
             router.cancel_in_flight();
         }
@@ -256,6 +268,7 @@ impl AppState {
     pub fn execute_panic_abort(&self) -> Result<PanicAbortResult, DomainError> {
         let start_ms = self.clock.now_ms();
         self.capture_paused_on_panic.store(true, Ordering::Release);
+        self.capture_generation.fetch_add(1, Ordering::SeqCst);
         self.input_abort_signal.trigger_abort();
         let input_flush_res = match self.input_adapter.lock() {
             Ok(mut input) => input.abort_and_flush().map_err(|e| e.to_string()),
@@ -293,6 +306,7 @@ impl AppState {
                 &fsm,
                 self.os_input_permission_ready(),
                 &extras,
+                self.capture_paused_on_panic.load(Ordering::Acquire),
             )
         };
 
@@ -394,6 +408,7 @@ impl AppState {
             &fsm,
             self.os_input_permission_ready(),
             &extras,
+            self.capture_paused_on_panic.load(Ordering::Acquire),
         ))
     }
 
@@ -565,6 +580,7 @@ impl AppState {
             &fsm,
             self.os_input_permission_ready(),
             &extras,
+            self.capture_paused_on_panic.load(Ordering::Acquire),
         ))
     }
 }
@@ -602,6 +618,7 @@ fn snapshot_from_fsm(
     fsm: &SessionFsm,
     os_input_permission_ready: bool,
     extras: &SessionExtras,
+    capture_paused: bool,
 ) -> SessionStateSnapshot {
     let abort_reason = match fsm.state() {
         FsmState::ContainmentAborting { reason } => Some(reason.as_str().to_string()),
@@ -616,6 +633,9 @@ fn snapshot_from_fsm(
         os_input_permission_ready,
         abort_reason,
         revision: extras.revision,
+        capture_paused,
+        buffers_purged: None,
+        cleanup_error: None,
     }
 }
 
@@ -643,14 +663,25 @@ fn grant_capture_consent(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
+    execute_grant_capture_consent(&state, accepted, Some(&app))
+}
+
+/// Updates capture consent, revoking authority before purging buffers on withdrawal and
+/// reporting cleanup outcome on the returned snapshot.
+pub fn execute_grant_capture_consent(
+    state: &Arc<AppState>,
+    accepted: bool,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SessionStateSnapshot, String> {
     if accepted {
         state
             .capture_paused_on_panic
             .store(false, Ordering::Release);
     } else {
-        state.purge_ephemeral_media()?;
+        state.capture_generation.fetch_add(1, Ordering::SeqCst);
     }
-    let snapshot = {
+
+    let mut snapshot = {
         let mut fsm = state
             .fsm
             .lock()
@@ -671,14 +702,75 @@ fn grant_capture_consent(
             &fsm,
             state.os_input_permission_ready(),
             &extras,
+            state.capture_paused_on_panic.load(Ordering::Acquire),
         )
     };
-    let _ = app.emit(
-        EVENT_FSM_STATE_CHANGED,
-        FsmStateChangedEvent {
-            snapshot: snapshot.clone(),
-        },
-    );
+
+    if !accepted {
+        let purge_res = state.purge_ephemeral_media();
+        snapshot.buffers_purged = Some(purge_res.is_ok());
+        snapshot.cleanup_error = purge_res.err();
+    }
+
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            EVENT_FSM_STATE_CHANGED,
+            FsmStateChangedEvent {
+                snapshot: snapshot.clone(),
+            },
+        );
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn resume_capture(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<SessionStateSnapshot, String> {
+    execute_resume_capture(&state, Some(&app))
+}
+
+/// Clears `capture_paused_on_panic` when capture consent is active and not in containment.
+pub fn execute_resume_capture(
+    state: &Arc<AppState>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SessionStateSnapshot, String> {
+    let snapshot = {
+        let fsm = state
+            .fsm
+            .lock()
+            .map_err(|_| "SessionFsm lock poisoned".to_string())?;
+        if !fsm.capture_consent_granted() {
+            return Err("capture consent is required before resuming capture".to_string());
+        }
+        if matches!(fsm.state(), FsmState::ContainmentAborting { .. }) {
+            return Err("cannot resume capture while containment is active".to_string());
+        }
+        state
+            .capture_paused_on_panic
+            .store(false, Ordering::Release);
+        let mut extras = state
+            .extras
+            .lock()
+            .map_err(|_| "SessionExtras lock poisoned".to_string())?;
+        extras.revision = extras.revision.saturating_add(1);
+        snapshot_from_fsm(
+            &state.session_id,
+            &fsm,
+            state.os_input_permission_ready(),
+            &extras,
+            false,
+        )
+    };
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            EVENT_FSM_STATE_CHANGED,
+            FsmStateChangedEvent {
+                snapshot: snapshot.clone(),
+            },
+        );
+    }
     Ok(snapshot)
 }
 
@@ -727,6 +819,7 @@ async fn set_ai_mode(
             &fsm,
             state.os_input_permission_ready(),
             &extras,
+            state.capture_paused_on_panic.load(Ordering::Acquire),
         )
     };
 
@@ -757,7 +850,7 @@ pub async fn execute_trigger_capture(
     let trace_id = state.next_trace_id();
     let start_ms = state.clock.now_ms();
 
-    let (ai_mode, pcm_samples) = {
+    let (ai_mode, pcm_samples, turn_id) = {
         let mut fsm = state
             .fsm
             .lock()
@@ -766,20 +859,43 @@ pub async fn execute_trigger_capture(
             .map_err(|e| e.to_string())?;
         fsm.apply(FsmEvent::CaptureCompleted, None)
             .map_err(|e| e.to_string())?;
+        let turn_id = state.inference_turn_id.fetch_add(1, Ordering::SeqCst) + 1;
         let pcm_samples = state
             .media
             .lock()
-            .map(|mut m| m.audio_fifo.drain_samples(m.audio_fifo.len()))
+            .map(|mut m| {
+                let mut samples = m.vad.take_active_utterance();
+                let fifo_len = m.audio_fifo.len();
+                if fifo_len > 0 {
+                    samples.extend(m.audio_fifo.drain_samples(fifo_len));
+                }
+                samples
+            })
             .unwrap_or_default();
-        (fsm.ai_mode(), pcm_samples)
+        (fsm.ai_mode(), pcm_samples, turn_id)
     };
 
-    let transcript_segment = if !pcm_samples.is_empty() {
+    let cancel = {
+        let router = state.ai_router.read().await;
+        router.begin_turn_cancellation()
+    };
+
+    let transcript_segment = if !pcm_samples.is_empty()
+        && state.inference_turn_id.load(Ordering::SeqCst) == turn_id
+        && !cancel.is_cancelled()
+    {
         let pcm_bytes = crate::pipeline::pcm_i16_to_le_bytes(&pcm_samples);
         let idempotency_key = format!("{}:{trace_id}", state.session_id);
         let router = state.ai_router.read().await;
         match router
-            .transcribe_audio(ai_mode, &pcm_bytes, None, &idempotency_key, &trace_id)
+            .transcribe_audio_cancellable(
+                ai_mode,
+                &pcm_bytes,
+                None,
+                &idempotency_key,
+                &trace_id,
+                cancel.clone(),
+            )
             .await
         {
             Ok(stt) => {
@@ -804,6 +920,16 @@ pub async fn execute_trigger_capture(
         None
     };
 
+    if state.inference_turn_id.load(Ordering::SeqCst) != turn_id || cancel.is_cancelled() {
+        tracing::info!(
+            session_id = %state.session_id,
+            trace_id = %trace_id,
+            turn_id = turn_id,
+            "ignoring superseded or cancelled trigger_capture before inference"
+        );
+        return state.snapshot().map_err(|e| e.to_string());
+    }
+
     let ocr_context: Option<String> = None;
 
     if transcript_segment.is_none() && ocr_context.is_none() {
@@ -812,6 +938,9 @@ pub async fn execute_trigger_capture(
                 .fsm
                 .lock()
                 .map_err(|_| "SessionFsm lock poisoned".to_string())?;
+            if state.inference_turn_id.load(Ordering::SeqCst) != turn_id {
+                return state.snapshot().map_err(|e| e.to_string());
+            }
             let _ = fsm.apply(FsmEvent::InferenceFailedSchema, None);
             let _ = fsm.apply(
                 FsmEvent::ContainmentCompleted {
@@ -830,6 +959,7 @@ pub async fn execute_trigger_capture(
                 &fsm,
                 state.os_input_permission_ready(),
                 &extras,
+                state.capture_paused_on_panic.load(Ordering::Acquire),
             )
         };
         if let Some(handle) = app {
@@ -862,7 +992,7 @@ pub async fn execute_trigger_capture(
 
     let infer_res: Result<AssistantSuggestion, DomainError> = {
         let router = state.ai_router.read().await;
-        router.infer_async(&req).await
+        router.infer_async_cancellable(&req, cancel).await
     };
 
     let (snapshot, maybe_suggestion) = {
@@ -870,6 +1000,25 @@ pub async fn execute_trigger_capture(
             .fsm
             .lock()
             .map_err(|_| "SessionFsm lock poisoned".to_string())?;
+        if state.inference_turn_id.load(Ordering::SeqCst) != turn_id {
+            tracing::info!(
+                session_id = %state.session_id,
+                trace_id = %trace_id,
+                turn_id = turn_id,
+                "ignoring superseded Target A trigger_capture result"
+            );
+            let extras = state
+                .extras
+                .lock()
+                .map_err(|_| "SessionExtras lock poisoned".to_string())?;
+            return Ok(snapshot_from_fsm(
+                &state.session_id,
+                &fsm,
+                state.os_input_permission_ready(),
+                &extras,
+                state.capture_paused_on_panic.load(Ordering::Acquire),
+            ));
+        }
         let mut extras = state
             .extras
             .lock()
@@ -891,6 +1040,7 @@ pub async fn execute_trigger_capture(
                         &fsm,
                         state.os_input_permission_ready(),
                         &extras,
+                        state.capture_paused_on_panic.load(Ordering::Acquire),
                     ),
                     Some(suggestion),
                 )
@@ -913,6 +1063,7 @@ pub async fn execute_trigger_capture(
                         &fsm,
                         state.os_input_permission_ready(),
                         &extras,
+                        state.capture_paused_on_panic.load(Ordering::Acquire),
                     ),
                     None,
                 )
@@ -1038,19 +1189,28 @@ fn update_overlay_interactive_rects(rects: Vec<InteractiveRect>) -> Result<(), S
     Ok(())
 }
 
-/// Processes one synthetic or live media tick through `MediaPipelineState` and emits events.
-pub async fn process_media_tick(
+/// Ingests one media tick synchronously under `media` lock, discarding stale-generation
+/// or inactive-capture ticks before they can refill purged buffers, and emits A/V status.
+pub fn ingest_media_tick_sync(
     state: &Arc<AppState>,
     frame: Option<core_domain::buffers::VideoFrame>,
     pcm_samples: &[i16],
+    expected_gen: Option<u64>,
     app: Option<&tauri::AppHandle>,
-) -> Result<AvSyncStatusEvent, DomainError> {
+) -> Result<Option<crate::pipeline::MediaIngestOutcome>, DomainError> {
     let now_ms = state.clock.now_ms();
     let outcome = {
         let mut media = state
             .media
             .lock()
             .map_err(|_| DomainError::PortError("MediaPipelineState lock poisoned".to_string()))?;
+        if let Some(gen_expected) = expected_gen {
+            if state.capture_generation.load(Ordering::SeqCst) != gen_expected
+                || !state.is_capture_active()
+            {
+                return Ok(None);
+            }
+        }
         ingest_media_step(&mut media, frame, pcm_samples, now_ms)
     };
 
@@ -1058,14 +1218,33 @@ pub async fn process_media_tick(
         let _ = handle.emit(EVENT_MEDIA_AV_SYNC_STATUS, &outcome.sync_event);
     }
 
+    Ok(Some(outcome))
+}
+
+/// Processes one synthetic or live media tick through `MediaPipelineState` and emits events.
+pub async fn process_media_tick(
+    state: &Arc<AppState>,
+    frame: Option<core_domain::buffers::VideoFrame>,
+    pcm_samples: &[i16],
+    app: Option<&tauri::AppHandle>,
+) -> Result<AvSyncStatusEvent, DomainError> {
+    let Some(outcome) = ingest_media_tick_sync(state, frame, pcm_samples, None, app)? else {
+        return Err(DomainError::PortError(
+            "media tick discarded because capture is inactive".to_string(),
+        ));
+    };
+
     for utterance in outcome.completed_utterances {
         let trace_id = state.next_trace_id();
-        match run_vad_inference_cycle(
-            &state.fsm,
-            &state.media,
-            &state.ai_router,
-            &state.clock,
-            &state.session_id,
+        match run_vad_inference_cycle_with_turn(
+            VadInferenceContext {
+                fsm_lock: &state.fsm,
+                media_lock: &state.media,
+                ai_router: &state.ai_router,
+                clock: &state.clock,
+                turn_counter: &state.inference_turn_id,
+                session_id: &state.session_id,
+            },
             &trace_id,
             &utterance,
         )
@@ -1099,15 +1278,84 @@ pub async fn process_media_tick(
     Ok(outcome.sync_event)
 }
 
-/// Spawns the Target A screen + audio capture loop.
+/// Spawns the Target A screen + audio capture loop and a separate bounded VAD inference worker.
 ///
-/// Adapters are initialized only after capture consent is granted and are dropped
-/// (with ephemeral buffers purged) on consent revocation, panic abort, or shutdown.
+/// Device polling and A/V status emission never await STT or LLM inference.
+/// Adapters are initialized only after capture consent is granted, retried independently with
+/// backoff on failure, and dropped (with ephemeral buffers purged) on revocation, panic, or shutdown.
 fn spawn_media_capture_producer(
     app_handle: tauri::AppHandle,
     state: Arc<AppState>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let (vad_tx, mut vad_rx) = tokio::sync::mpsc::channel::<(Vec<i16>, u64)>(4);
+
+    let worker_state = Arc::clone(&state);
+    let worker_app = app_handle.clone();
+    let mut worker_shutdown = shutdown_rx.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = worker_shutdown.changed() => {
+                    if *worker_shutdown.borrow() {
+                        break;
+                    }
+                }
+                maybe_item = vad_rx.recv() => {
+                    let Some((pcm_samples, item_gen)) = maybe_item else {
+                        break;
+                    };
+                    if !worker_state.is_capture_active()
+                        || worker_state.capture_generation.load(Ordering::SeqCst) != item_gen
+                    {
+                        continue;
+                    }
+                    let trace_id = worker_state.next_trace_id();
+                    match run_vad_inference_cycle_with_turn(
+                        VadInferenceContext {
+                            fsm_lock: &worker_state.fsm,
+                            media_lock: &worker_state.media,
+                            ai_router: &worker_state.ai_router,
+                            clock: &worker_state.clock,
+                            turn_counter: &worker_state.inference_turn_id,
+                            session_id: &worker_state.session_id,
+                        },
+                        &trace_id,
+                        &pcm_samples,
+                    )
+                    .await
+                    {
+                        Ok(VadInferenceOutcome::Skipped(_)) => {}
+                        Ok(VadInferenceOutcome::SuggestionReady { suggestion, .. }) => {
+                            let _ = worker_app.emit(EVENT_AI_SUGGESTION_READY, suggestion);
+                            if let Ok(snap) = worker_state.snapshot() {
+                                let _ = worker_app.emit(
+                                    EVENT_FSM_STATE_CHANGED,
+                                    FsmStateChangedEvent { snapshot: snap },
+                                );
+                            }
+                        }
+                        Ok(VadInferenceOutcome::FailedClosed { .. }) => {
+                            if let Ok(snap) = worker_state.snapshot() {
+                                let _ = worker_app.emit(
+                                    EVENT_FSM_STATE_CHANGED,
+                                    FsmStateChangedEvent { snapshot: snap },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id = %worker_state.session_id,
+                                error = %err,
+                                "VAD inference worker error"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     tauri::async_runtime::spawn(async move {
         #[cfg(windows)]
         use adapters_windows::capture::win32::{DxgiScreenAdapter, WasapiLoopbackAdapter};
@@ -1115,11 +1363,22 @@ fn spawn_media_capture_producer(
         use core_domain::ports::{AudioPort, ScreenPort};
 
         #[cfg(windows)]
+        const INITIAL_RETRY_BACKOFF_MS: u64 = 500;
+        #[cfg(windows)]
+        const MAX_RETRY_BACKOFF_MS: u64 = 10_000;
+
+        #[cfg(windows)]
         let mut screen: Option<DxgiScreenAdapter> = None;
         #[cfg(windows)]
         let mut audio: Option<WasapiLoopbackAdapter> = None;
         #[cfg(windows)]
-        let mut init_attempted = false;
+        let mut screen_next_retry_ms: u64 = 0;
+        #[cfg(windows)]
+        let mut screen_backoff_ms: u64 = INITIAL_RETRY_BACKOFF_MS;
+        #[cfg(windows)]
+        let mut audio_next_retry_ms: u64 = 0;
+        #[cfg(windows)]
+        let mut audio_backoff_ms: u64 = INITIAL_RETRY_BACKOFF_MS;
 
         let mut was_active = false;
         let mut ticker = tokio::time::interval(std::time::Duration::from_millis(33));
@@ -1144,7 +1403,10 @@ fn spawn_media_capture_producer(
                             {
                                 drop(screen.take());
                                 drop(audio.take());
-                                init_attempted = false;
+                                screen_next_retry_ms = 0;
+                                screen_backoff_ms = INITIAL_RETRY_BACKOFF_MS;
+                                audio_next_retry_ms = 0;
+                                audio_backoff_ms = INITIAL_RETRY_BACKOFF_MS;
                             }
                             let _ = state.purge_ephemeral_media();
                             was_active = false;
@@ -1152,30 +1414,46 @@ fn spawn_media_capture_producer(
                         continue;
                     }
                     was_active = true;
+                    let tick_gen = state.capture_generation.load(Ordering::SeqCst);
 
                     let now_ms = state.clock.now_ms();
                     #[cfg(windows)]
                     let (frame, pcm_samples) = {
-                        if !init_attempted {
-                            init_attempted = true;
-                            if screen.is_none() {
-                                match DxgiScreenAdapter::new(0) {
-                                    Ok(adapter) => screen = Some(adapter),
-                                    Err(err) => tracing::warn!(
+                        if screen.is_none() && now_ms >= screen_next_retry_ms {
+                            match DxgiScreenAdapter::new(0) {
+                                Ok(adapter) => {
+                                    screen = Some(adapter);
+                                    screen_backoff_ms = INITIAL_RETRY_BACKOFF_MS;
+                                    screen_next_retry_ms = 0;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
                                         session_id = %state.session_id,
+                                        backoff_ms = screen_backoff_ms,
                                         error = %err,
                                         "DXGI screen capture unavailable"
-                                    ),
+                                    );
+                                    screen_next_retry_ms = now_ms.saturating_add(screen_backoff_ms);
+                                    screen_backoff_ms = (screen_backoff_ms * 2).min(MAX_RETRY_BACKOFF_MS);
                                 }
                             }
-                            if audio.is_none() {
-                                match WasapiLoopbackAdapter::new() {
-                                    Ok(adapter) => audio = Some(adapter),
-                                    Err(err) => tracing::warn!(
+                        }
+                        if audio.is_none() && now_ms >= audio_next_retry_ms {
+                            match WasapiLoopbackAdapter::new() {
+                                Ok(adapter) => {
+                                    audio = Some(adapter);
+                                    audio_backoff_ms = INITIAL_RETRY_BACKOFF_MS;
+                                    audio_next_retry_ms = 0;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
                                         session_id = %state.session_id,
+                                        backoff_ms = audio_backoff_ms,
                                         error = %err,
                                         "WASAPI loopback audio capture unavailable"
-                                    ),
+                                    );
+                                    audio_next_retry_ms = now_ms.saturating_add(audio_backoff_ms);
+                                    audio_backoff_ms = (audio_backoff_ms * 2).min(MAX_RETRY_BACKOFF_MS);
                                 }
                             }
                         }
@@ -1216,14 +1494,31 @@ fn spawn_media_capture_producer(
                     ) = (None, Vec::new());
 
                     if frame.is_some() || !pcm_samples.is_empty() {
-                        if let Err(err) =
-                            process_media_tick(&state, frame, &pcm_samples, Some(&app_handle)).await
-                        {
-                            tracing::warn!(
-                                session_id = %state.session_id,
-                                error = %err,
-                                "media capture tick failed"
-                            );
+                        match ingest_media_tick_sync(
+                            &state,
+                            frame,
+                            &pcm_samples,
+                            Some(tick_gen),
+                            Some(&app_handle),
+                        ) {
+                            Ok(Some(outcome)) => {
+                                for utterance in outcome.completed_utterances {
+                                    if vad_tx.try_send((utterance, tick_gen)).is_err() {
+                                        tracing::debug!(
+                                            session_id = %state.session_id,
+                                            "VAD inference worker queue full; coalescing utterance"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    session_id = %state.session_id,
+                                    error = %err,
+                                    "media capture tick failed"
+                                );
+                            }
                         }
                     }
                 }
@@ -1316,6 +1611,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_session_state,
             grant_capture_consent,
+            resume_capture,
             set_ai_mode,
             trigger_capture,
             panic_abort,
@@ -1940,10 +2236,14 @@ mod tests {
             fsm.apply(FsmEvent::GrantCaptureConsent { accepted: true }, None)
                 .expect("grant consent");
         }
-        {
-            let mut media = state.media.lock().expect("media lock");
-            let _ = media.audio_fifo.push_samples(100, &[1_200i16; 320]);
-        }
+        // Ingest live audio frames (voiced speech) through process_media_tick so VAD buffers
+        // the active utterance rather than inserting samples directly into audio_fifo.
+        let speech_pcm: Vec<i16> = (0..960)
+            .map(|i| if (i / 16) % 2 == 0 { 4_000 } else { -4_000 })
+            .collect();
+        let _ = process_media_tick(&state, None, &speech_pcm, None)
+            .await
+            .expect("live audio ingest");
 
         let snap = execute_trigger_capture(&state, None)
             .await
@@ -1953,5 +2253,35 @@ mod tests {
         assert!(prompt.contains("Summarize quarterly latency metrics."));
 
         server_task.abort();
+    }
+
+    #[test]
+    fn consent_withdrawal_revokes_authority_even_when_media_lock_poisoned_and_resume_works() {
+        let state = test_app_state("http://127.0.0.1:11434");
+        execute_grant_capture_consent(&state, true, None).expect("grant consent");
+        assert!(state.is_capture_active());
+
+        let abort_res = state.execute_panic_abort().expect("panic abort");
+        assert!(abort_res.snapshot.capture_paused);
+        assert!(!state.is_capture_active());
+
+        let resumed = execute_resume_capture(&state, None).expect("resume capture");
+        assert!(!resumed.capture_paused);
+        assert!(state.is_capture_active());
+
+        // Poison media mutex on a separate thread and verify consent withdrawal still revokes authority.
+        let state_for_poison = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_for_poison.media.lock().expect("media lock");
+            panic!("intentional poison for test");
+        })
+        .join();
+
+        let revoked = execute_grant_capture_consent(&state, false, None)
+            .expect("consent withdrawal must succeed even if media cleanup fails");
+        assert!(!revoked.capture_consent_granted);
+        assert_eq!(revoked.state, "Idle");
+        assert_eq!(revoked.buffers_purged, Some(false));
+        assert!(revoked.cleanup_error.is_some());
     }
 }

@@ -1,6 +1,7 @@
 //! Ephemeral media pipeline: 4-frame video ring, 10s 16 kHz audio FIFO,
 //! deterministic VAD trigger, `±250 ms` A/V aligner, and async AI inference bridge.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -10,7 +11,7 @@ use core_domain::buffers::{
 };
 use core_domain::clock::{AvAligner, AvSyncStatus, MonotonicClock};
 use core_domain::fsm::{FsmEvent, FsmState, SessionFsm};
-use core_domain::ports::{AiMode, AssistantSuggestion, InferenceRequest};
+use core_domain::ports::{AssistantSuggestion, InferenceRequest};
 use core_domain::router::{Modality, Persona, PromptRouter};
 use core_domain::DomainError;
 use serde::{Deserialize, Serialize};
@@ -178,6 +179,16 @@ pub fn pcm_i16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
     bytes
 }
 
+/// Shared host dependencies for a turn-scoped VAD inference cycle.
+pub struct VadInferenceContext<'a> {
+    pub fsm_lock: &'a Mutex<SessionFsm>,
+    pub media_lock: &'a Mutex<MediaPipelineState>,
+    pub ai_router: &'a Arc<RwLock<AiRouter>>,
+    pub clock: &'a StdMonotonicClock,
+    pub turn_counter: &'a AtomicU64,
+    pub session_id: &'a str,
+}
+
 /// Executes a gated VAD-to-FSM-to-AI inference cycle without holding `SessionFsm` locks across `.await`.
 pub async fn run_vad_inference_cycle(
     fsm_lock: &Mutex<SessionFsm>,
@@ -188,15 +199,39 @@ pub async fn run_vad_inference_cycle(
     trace_id: &str,
     pcm_samples: &[i16],
 ) -> Result<VadInferenceOutcome, DomainError> {
+    let local_turn = AtomicU64::new(0);
+    run_vad_inference_cycle_with_turn(
+        VadInferenceContext {
+            fsm_lock,
+            media_lock,
+            ai_router,
+            clock,
+            turn_counter: &local_turn,
+            session_id,
+        },
+        trace_id,
+        pcm_samples,
+    )
+    .await
+}
+
+/// Executes a turn-scoped VAD-to-FSM-to-AI inference cycle, tying completion to `turn_counter`
+/// and preserving cancellation across STT and chat completion.
+pub async fn run_vad_inference_cycle_with_turn(
+    ctx: VadInferenceContext<'_>,
+    trace_id: &str,
+    pcm_samples: &[i16],
+) -> Result<VadInferenceOutcome, DomainError> {
     if pcm_samples.is_empty() {
         return Ok(VadInferenceOutcome::Skipped("empty_pcm"));
     }
 
-    let start_ms = clock.now_ms();
+    let start_ms = ctx.clock.now_ms();
 
     // Phase 1: Synchronous FSM gate + transition (lock released before any `.await`).
-    let ai_mode = {
-        let mut fsm = fsm_lock
+    let (ai_mode, turn_id) = {
+        let mut fsm = ctx
+            .fsm_lock
             .lock()
             .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
 
@@ -213,49 +248,81 @@ pub async fn run_vad_inference_cycle(
 
         fsm.apply(FsmEvent::TriggerCapture, None)?;
         fsm.apply(FsmEvent::CaptureCompleted, None)?;
+        let turn_id = ctx.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
 
-        fsm.ai_mode()
+        (fsm.ai_mode(), turn_id)
     };
 
-    // Phase 2: Async STT + LLM inference (zero FSM lock held).
+    // Phase 2: Async STT + LLM inference (zero FSM lock held; single cancellation lifetime).
     let pcm_bytes = pcm_i16_to_le_bytes(pcm_samples);
-    let idempotency_key = format!("{session_id}:{trace_id}");
+    let idempotency_key = format!("{}:{trace_id}", ctx.session_id);
 
     let inference_res: Result<AssistantSuggestion, DomainError> = {
-        let router = ai_router.read().await;
-        match router
-            .transcribe_audio(ai_mode, &pcm_bytes, None, &idempotency_key, trace_id)
-            .await
-        {
-            Ok(stt) => {
-                let prompt_router = PromptRouter::new(Persona::DecisionSupport, 4);
-                let ocr_context: Option<String> = None;
-                let has_screen_context = ocr_context.is_some();
-                let route = prompt_router
-                    .build_route(has_screen_context, true, ai_mode)
-                    .unwrap_or(core_domain::router::PromptRouteConfig {
-                        modality: Modality::AudioOnly,
-                        persona: Persona::DecisionSupport,
-                        ai_mode,
-                        max_talking_points: 4,
-                    });
-                let req = InferenceRequest {
-                    session_id: session_id.to_string(),
-                    trace_id: trace_id.to_string(),
-                    route,
-                    transcript_segment: Some(stt.text),
-                    ocr_context,
-                };
-                router.infer_async(&req).await
+        let router = ctx.ai_router.read().await;
+        let cancel = router.begin_turn_cancellation();
+        if ctx.turn_counter.load(Ordering::SeqCst) != turn_id {
+            Err(DomainError::PortError(
+                "VAD turn superseded before STT".to_string(),
+            ))
+        } else {
+            match router
+                .transcribe_audio_cancellable(
+                    ai_mode,
+                    &pcm_bytes,
+                    None,
+                    &idempotency_key,
+                    trace_id,
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(stt) => {
+                    if ctx.turn_counter.load(Ordering::SeqCst) != turn_id || cancel.is_cancelled() {
+                        Err(DomainError::PortError(
+                            "VAD turn cancelled before chat".to_string(),
+                        ))
+                    } else {
+                        let prompt_router = PromptRouter::new(Persona::DecisionSupport, 4);
+                        let ocr_context: Option<String> = None;
+                        let has_screen_context = ocr_context.is_some();
+                        let route = prompt_router
+                            .build_route(has_screen_context, true, ai_mode)
+                            .unwrap_or(core_domain::router::PromptRouteConfig {
+                                modality: Modality::AudioOnly,
+                                persona: Persona::DecisionSupport,
+                                ai_mode,
+                                max_talking_points: 4,
+                            });
+                        let req = InferenceRequest {
+                            session_id: ctx.session_id.to_string(),
+                            trace_id: trace_id.to_string(),
+                            route,
+                            transcript_segment: Some(stt.text),
+                            ocr_context,
+                        };
+                        router.infer_async_cancellable(&req, cancel).await
+                    }
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
         }
     };
 
-    // Phase 3: Re-acquire FSM lock synchronously to apply outcome.
-    let mut fsm = fsm_lock
+    // Phase 3: Re-acquire FSM lock synchronously to apply outcome only if turn is still active.
+    let mut fsm = ctx
+        .fsm_lock
         .lock()
         .map_err(|_| DomainError::PortError("SessionFsm lock poisoned".to_string()))?;
+
+    if ctx.turn_counter.load(Ordering::SeqCst) != turn_id {
+        tracing::info!(
+            session_id = %ctx.session_id,
+            trace_id = %trace_id,
+            turn_id = turn_id,
+            "ignoring superseded Target A VAD inference result"
+        );
+        return Ok(VadInferenceOutcome::Skipped("superseded_turn"));
+    }
 
     match inference_res {
         Ok(suggestion) => {
@@ -265,9 +332,9 @@ pub async fn run_vad_inference_cycle(
                 },
                 None,
             )?;
-            let latency_ms = clock.now_ms().saturating_sub(start_ms);
+            let latency_ms = ctx.clock.now_ms().saturating_sub(start_ms);
             tracing::info!(
-                session_id = %session_id,
+                session_id = %ctx.session_id,
                 trace_id = %trace_id,
                 mode = ?ai_mode,
                 trigger = "vad",
@@ -288,11 +355,11 @@ pub async fn run_vad_inference_cycle(
                 },
                 None,
             )?;
-            if let Ok(mut media) = media_lock.lock() {
+            if let Ok(mut media) = ctx.media_lock.lock() {
                 media.purge_ephemeral();
             }
             tracing::warn!(
-                session_id = %session_id,
+                session_id = %ctx.session_id,
                 trace_id = %trace_id,
                 error = %err,
                 state = final_state.label(),

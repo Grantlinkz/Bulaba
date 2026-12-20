@@ -27,7 +27,7 @@ use tokio::sync::RwLock;
 
 use crate::pipeline::{
     ingest_hardware_tap_step, run_vad_inference_cycle, MediaPipelineState, StdMonotonicClock,
-    VadInferenceOutcome,
+    VadInferenceContext, VadInferenceOutcome,
 };
 
 /// Tauri event names (Backend -> UI).
@@ -45,6 +45,10 @@ pub struct SessionStateSnapshot {
     pub cloud_consent_granted: bool,
     pub os_input_permission_ready: bool,
     pub abort_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffers_purged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
 }
 
 /// Payload emitted on `fsm://state-changed`.
@@ -220,6 +224,8 @@ fn snapshot_from_fsm(session_id: &str, fsm: &SessionFsm) -> SessionStateSnapshot
         cloud_consent_granted: fsm.cloud_consent_granted(),
         os_input_permission_ready: false,
         abort_reason,
+        buffers_purged: None,
+        cleanup_error: None,
     }
 }
 
@@ -254,10 +260,17 @@ fn grant_capture_consent(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
-    if !accepted {
-        let _ = state.purge_ephemeral_media();
-    }
-    let snapshot = {
+    execute_grant_capture_consent(&state, accepted, Some(&app))
+}
+
+/// Updates capture consent, revoking authority before purging buffers on withdrawal and
+/// reporting cleanup outcome on the returned snapshot.
+pub fn execute_grant_capture_consent(
+    state: &Arc<AppState>,
+    accepted: bool,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SessionStateSnapshot, String> {
+    let mut snapshot = {
         let mut fsm = state
             .fsm
             .lock()
@@ -266,12 +279,19 @@ fn grant_capture_consent(
             .map_err(|e| e.to_string())?;
         snapshot_from_fsm(&state.session_id, &fsm)
     };
-    let _ = app.emit(
-        EVENT_FSM_STATE_CHANGED,
-        FsmStateChangedEvent {
-            snapshot: snapshot.clone(),
-        },
-    );
+    if !accepted {
+        let purge_res = state.purge_ephemeral_media();
+        snapshot.buffers_purged = Some(purge_res.is_ok());
+        snapshot.cleanup_error = purge_res.err();
+    }
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            EVENT_FSM_STATE_CHANGED,
+            FsmStateChangedEvent {
+                snapshot: snapshot.clone(),
+            },
+        );
+    }
     Ok(snapshot)
 }
 
@@ -326,10 +346,20 @@ async fn trigger_capture(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<SessionStateSnapshot, String> {
+    execute_trigger_capture(&state, Some(&app)).await
+}
+
+/// Captures available context from `MediaPipelineState`, transcribes buffered PCM audio,
+/// and invokes `AiRouter::infer_async_cancellable`, returning an explicit no-context error
+/// if neither transcript nor OCR context is available.
+pub async fn execute_trigger_capture(
+    state: &Arc<AppState>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SessionStateSnapshot, String> {
     let trace_id = state.next_trace_id();
     let start_ms = state.clock.now_ms();
 
-    let (ai_mode, turn_id) = {
+    let (ai_mode, pcm_samples, turn_id) = {
         let mut fsm = state
             .fsm
             .lock()
@@ -339,13 +369,107 @@ async fn trigger_capture(
         fsm.apply(FsmEvent::CaptureCompleted, None)
             .map_err(|e| e.to_string())?;
         let turn_id = state.inference_turn_id.fetch_add(1, Ordering::SeqCst) + 1;
-        (fsm.ai_mode(), turn_id)
+        let pcm_samples = state
+            .media
+            .lock()
+            .map(|mut m| {
+                let mut samples = m.vad.take_active_utterance();
+                let fifo_len = m.audio_fifo.len();
+                if fifo_len > 0 {
+                    samples.extend(m.audio_fifo.drain_samples(fifo_len));
+                }
+                samples
+            })
+            .unwrap_or_default();
+        (fsm.ai_mode(), pcm_samples, turn_id)
     };
 
-    let prompt_router = PromptRouter::new(Persona::DecisionSupport, 4);
+    let cancel = {
+        let router = state.ai_router.read().await;
+        router.begin_turn_cancellation()
+    };
+
+    let transcript_segment = if !pcm_samples.is_empty()
+        && state.inference_turn_id.load(Ordering::SeqCst) == turn_id
+        && !cancel.is_cancelled()
+    {
+        let pcm_bytes = crate::pipeline::pcm_i16_to_le_bytes(&pcm_samples);
+        let idempotency_key = format!("{}:{trace_id}", state.session_id);
+        let router = state.ai_router.read().await;
+        match router
+            .transcribe_audio_cancellable(
+                ai_mode,
+                &pcm_bytes,
+                None,
+                &idempotency_key,
+                &trace_id,
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(stt) => {
+                let trimmed = stt.text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %state.session_id,
+                    trace_id = %trace_id,
+                    error = %err,
+                    "Target B trigger_capture STT failed"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if state.inference_turn_id.load(Ordering::SeqCst) != turn_id || cancel.is_cancelled() {
+        tracing::info!(
+            session_id = %state.session_id,
+            trace_id = %trace_id,
+            turn_id = turn_id,
+            "ignoring superseded Target B trigger_capture before inference"
+        );
+        return state.snapshot().map_err(|e| e.to_string());
+    }
+
     let ocr_context: Option<String> = None;
+
+    if transcript_segment.is_none() && ocr_context.is_none() {
+        let snapshot = {
+            let mut fsm = state
+                .fsm
+                .lock()
+                .map_err(|_| "SessionFsm lock poisoned".to_string())?;
+            if state.inference_turn_id.load(Ordering::SeqCst) != turn_id {
+                return state.snapshot().map_err(|e| e.to_string());
+            }
+            let _ = fsm.apply(FsmEvent::InferenceFailedSchema, None);
+            let _ = fsm.apply(
+                FsmEvent::ContainmentCompleted {
+                    revert_to_idle: false,
+                },
+                None,
+            );
+            snapshot_from_fsm(&state.session_id, &fsm)
+        };
+        if let Some(handle) = app {
+            let _ = handle.emit(EVENT_FSM_STATE_CHANGED, FsmStateChangedEvent { snapshot });
+        }
+        return Err(
+            "no capture context available (no audio transcript or OCR context)".to_string(),
+        );
+    }
+
+    let prompt_router = PromptRouter::new(Persona::DecisionSupport, 4);
     let route = prompt_router
-        .build_route(ocr_context.is_some(), true, ai_mode)
+        .build_route(ocr_context.is_some(), transcript_segment.is_some(), ai_mode)
         .unwrap_or(core_domain::router::PromptRouteConfig {
             modality: Modality::AudioOnly,
             persona: Persona::DecisionSupport,
@@ -357,13 +481,13 @@ async fn trigger_capture(
         session_id: state.session_id.clone(),
         trace_id: trace_id.clone(),
         route,
-        transcript_segment: None,
+        transcript_segment,
         ocr_context,
     };
 
     let infer_res: Result<AssistantSuggestion, DomainError> = {
         let router = state.ai_router.read().await;
-        router.infer_async(&req).await
+        router.infer_async_cancellable(&req, cancel).await
     };
 
     let (snapshot, maybe_suggestion) = {
@@ -416,15 +540,17 @@ async fn trigger_capture(
         "Target B trigger_capture completed"
     );
 
-    let _ = app.emit(
-        EVENT_FSM_STATE_CHANGED,
-        FsmStateChangedEvent {
-            snapshot: snapshot.clone(),
-        },
-    );
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            EVENT_FSM_STATE_CHANGED,
+            FsmStateChangedEvent {
+                snapshot: snapshot.clone(),
+            },
+        );
 
-    if let Some(suggestion) = maybe_suggestion {
-        let _ = app.emit(EVENT_AI_SUGGESTION_READY, suggestion);
+        if let Some(suggestion) = maybe_suggestion {
+            let _ = handle.emit(EVENT_AI_SUGGESTION_READY, suggestion);
+        }
     }
 
     Ok(snapshot)
@@ -492,12 +618,14 @@ fn spawn_hardware_tap_producer(app_handle: tauri::AppHandle, state: Arc<AppState
                 let trace_id = state.next_trace_id();
                 if let Ok(VadInferenceOutcome::SuggestionReady { suggestion, .. }) =
                     run_vad_inference_cycle(
-                        &state.fsm,
-                        &state.media,
-                        &state.ai_router,
-                        &state.clock,
-                        &state.inference_turn_id,
-                        &state.session_id,
+                        VadInferenceContext {
+                            fsm_lock: &state.fsm,
+                            media_lock: &state.media,
+                            ai_router: &state.ai_router,
+                            clock: &state.clock,
+                            turn_counter: &state.inference_turn_id,
+                            session_id: &state.session_id,
+                        },
                         &trace_id,
                         &utterance,
                     )
@@ -564,6 +692,7 @@ mod tests {
     use axum::{Json, Router};
     use core_domain::buffers::{VadConfig, AUDIO_FIFO_CAPACITY_SAMPLES};
     use core_domain::fsm::PresentingMode;
+    use core_domain::ports::ScreenPort;
     use serde_json::json;
     use tokio::net::TcpListener;
 
@@ -711,7 +840,7 @@ mod tests {
         let mut cfg = AiRouterConfig::default();
         cfg.local.base_url = base_url;
         cfg.local.stt_model = "whisper-local".to_string();
-        cfg.local.llm_model = "qwen-local".to_string();
+        cfg.local.chat_model = "qwen-local".to_string();
 
         let creds = Arc::new(StaticTestCredentials {
             cloud_key: Some("test-secret-key".to_string()),
@@ -761,12 +890,14 @@ mod tests {
         assert_eq!(captured_utterances.len(), 1);
 
         let outcome = run_vad_inference_cycle(
-            &state.fsm,
-            &state.media,
-            &state.ai_router,
-            &state.clock,
-            &state.inference_turn_id,
-            &state.session_id,
+            VadInferenceContext {
+                fsm_lock: &state.fsm,
+                media_lock: &state.media,
+                ai_router: &state.ai_router,
+                clock: &state.clock,
+                turn_counter: &state.inference_turn_id,
+                session_id: &state.session_id,
+            },
             &state.next_trace_id(),
             &captured_utterances[0],
         )
@@ -815,5 +946,41 @@ mod tests {
         );
         let capture_to_present_ms = state.clock.now_ms().saturating_sub(start_ms);
         assert!(capture_to_present_ms < 2_500);
+    }
+
+    #[tokio::test]
+    async fn trigger_capture_rejects_missing_context_without_calling_llm() {
+        let base_url = spawn_mock_openai_server().await;
+        let mut cfg = AiRouterConfig::default();
+        cfg.local.base_url = base_url;
+        let router = AiRouter::new(cfg, Arc::new(StaticTestCredentials::default())).unwrap();
+        let state = AppState::with_router("target-b-no-ctx", router).unwrap();
+
+        execute_grant_capture_consent(&state, true, None).unwrap();
+        let err = execute_trigger_capture(&state, None)
+            .await
+            .expect_err("Target B trigger_capture must refuse empty context");
+        assert!(err.contains("no capture context available"));
+        assert_eq!(state.snapshot().unwrap().state, "Presenting.Manual");
+    }
+
+    #[test]
+    fn consent_withdrawal_revokes_authority_even_when_media_lock_poisoned() {
+        let state = AppState::new("target-b-poison-consent").unwrap();
+        execute_grant_capture_consent(&state, true, None).unwrap();
+
+        let state_for_poison = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_for_poison.media.lock().unwrap();
+            panic!("intentional poison for test");
+        })
+        .join();
+
+        let revoked = execute_grant_capture_consent(&state, false, None)
+            .expect("consent withdrawal must succeed even if media cleanup fails");
+        assert!(!revoked.capture_consent_granted);
+        assert_eq!(revoked.state, "Idle");
+        assert_eq!(revoked.buffers_purged, Some(false));
+        assert!(revoked.cleanup_error.is_some());
     }
 }

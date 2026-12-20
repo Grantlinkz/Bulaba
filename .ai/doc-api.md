@@ -80,11 +80,14 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 ## 4. Tauri v2 IPC Commands & Events
 
 ### Target A (`build-target-a`) & Shared Commands
-- `get_session_state` $\rightarrow$ Returns `SessionStateSnapshot` (`session_id`, `state`, `ai_mode`, `capture_consent_granted`, `cloud_consent_granted`, `os_input_permission_ready`, `abort_reason`, `revision`).
-- `grant_capture_consent(accepted)` $\rightarrow$ Records explicit first-run operator consent for audio/screen capture (required for all-party recording compliance before leaving `Idle`; revoking purges ephemeral media buffers).
+- `get_session_state` $\rightarrow$ Returns `SessionStateSnapshot` (`session_id`, `state`, `ai_mode`, `capture_consent_granted`, `cloud_consent_granted`, `os_input_permission_ready`, `abort_reason`, `revision`, and optional/default `capture_paused`, `buffers_purged`, `cleanup_error`).
+- `grant_capture_consent(accepted)` $\rightarrow$ Records explicit first-run operator consent for audio/screen capture (required for all-party recording compliance before leaving `Idle`). On withdrawal (`accepted: false`), revokes capture authority and bumps capture/turn generations *before* purging ephemeral media buffers, reporting cleanup outcome via `buffers_purged` and `cleanup_error` on `SessionStateSnapshot`.
 - `set_ai_mode(mode, consent_confirmed)` $\rightarrow$ Switches between `Local` (default) and `Cloud` (requires explicit opt-in + OS Keychain credential).
-- `trigger_capture()` $\rightarrow$ Hotkey-triggered capture-to-inference flow: derives `transcript_segment` from buffered PCM audio (via `AiRouter::transcribe_audio`) and `ocr_context`, returning an explicit no-context error (reverting FSM cleanly to `Presenting.Manual`) when neither is available.
-- `panic_abort()` $\rightarrow$ Immediately purges `VideoRingBuffer` / `AudioFifoBuffer`, cancels in-flight AI requests, and reverts FSM to `Presenting.Manual` (or `Idle` if already `Idle`) in `< 50 ms`, returning `PanicAbortResult` (`snapshot`, `panic_abort_latency_ms`, `buffers_purged`, optional `cleanup_error` when media cleanup fails so `buffers_purged: true` is reported only when cleanup actually ran).
+- `panic_abort()` $\rightarrow$ Immediately purges `VideoRingBuffer` / `AudioFifoBuffer`, cancels in-flight AI requests (across STT and chat), pauses capture (`capture_paused: true`), and reverts FSM to `Presenting.Manual` (or `Idle` if already `Idle`) in `< 50 ms`, returning `PanicAbortResult` (`snapshot`, `panic_abort_latency_ms`, `buffers_purged`, optional `cleanup_error` when media cleanup fails so `buffers_purged: true` is reported only when cleanup actually ran).
+
+### Target A Exclusive & Capture Commands (`build-target-a`)
+- `trigger_capture()` (Target A) $\rightarrow$ Hotkey-triggered capture-to-inference flow: extracts the active VAD utterance and any remaining `AudioFifoBuffer` samples, derives `transcript_segment` (via `AiRouter::transcribe_audio_cancellable`) and `ocr_context`, and returns an explicit no-context error (reverting FSM cleanly to `Presenting.Manual`) when neither is available; completion and `ai://suggestion-ready` emission are bound to the active turn ID.
+- `resume_capture()` (Target A) $\rightarrow$ Clears `capture_paused` after `panic_abort` when capture consent remains granted and containment is not active.
 - `update_overlay_interactive_rects(rects)` $\rightarrow$ Reports UI `[data-interactive="true"]` CSS-pixel client-area `InteractiveRect`s to the Win32 `OverlayClickThroughController` so non-control regions remain click-through.
 
 ### Target A Exclusive Commands (`profile-a-auto-capable`) & `adapters-windows/src/input`
@@ -96,7 +99,8 @@ All AI responses parsed by `ai-router/src/contract/` use strict schema validatio
 
 ### Target B (`build-target-b`) Read-Only Companion Commands & Hardware Tap Adapters
 - **Compile-Time Isolation**: `build-target-b` omits `profile-a-auto-capable`, `InputPort`, `issue_capability_token`, `enable_auto_mode`, `list_target_windows`, `get_foreground_hwnd`, `execute_auto_action`, and `update_overlay_interactive_rects`.
-- `get_session_state`, `grant_capture_consent(accepted)`, `set_ai_mode(mode, consent_confirmed)`, `trigger_capture()`, `panic_abort()` $\rightarrow$ Same fail-closed semantics as Target A with `os_input_permission_ready: false`.
+- `get_session_state`, `grant_capture_consent(accepted)`, `set_ai_mode(mode, consent_confirmed)`, `panic_abort()` $\rightarrow$ Same fail-closed semantics as Target A with `os_input_permission_ready: false`.
+- `trigger_capture()` (Target B) $\rightarrow$ Manual capture-to-inference command on the companion host: reads buffered hardware-tap PCM audio (active VAD utterance + `AudioFifoBuffer` remainder), transcribes it via `AiRouter::transcribe_audio_cancellable`, and refuses with an explicit no-context error (reverting FSM to `Presenting.Manual`) when no transcript or OCR context is available, without implying Target A's OS-capture guarantees.
 - `get_hardware_tap_status()` $\rightarrow$ Returns `HardwareTapReport` (`status`: `HardwareTapStatus` = `"ready" | "no_signal" | "hdcp_black_frame" | "signal_degraded" | "audio_missing"`, `edid_splitter_locked`, `uvc_device_present`, `uac_device_present`, `consecutive_degraded_frames`, `last_updated_ms`).
 - **`adapters-hardware-tap`**: Provides `HardwareTapScreenAdapter` (`ScreenPort`, 4-frame drop-oldest ring + HDCP black-frame detection), `HardwareTapAudioAdapter` (`AudioPort`, 10s 16 kHz PCM FIFO + `AudioGapMarker`), and `HardwareCredentialProvider` (`CredentialProvider` via `Win32_Security_Credentials` only, plus non-Windows fallback).
 
