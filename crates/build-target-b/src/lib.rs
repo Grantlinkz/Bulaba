@@ -733,6 +733,7 @@ mod tests {
             });
             Json(json!({
                 "id": "chatcmpl-target-b",
+                "model": "qwen-local",
                 "choices": [{
                     "index": 0,
                     "message": {

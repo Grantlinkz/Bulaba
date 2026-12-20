@@ -1725,7 +1725,11 @@ mod tests {
                     let content = serde_json::to_string(&suggestion).expect("serialize");
                     Json(json!({
                         "id": "chatcmpl-1",
-                        "choices": [{ "message": { "role": "assistant", "content": content } }]
+                        "model": "llama3.2-vision",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": content }
+                        }]
                     }))
                 }),
             );
@@ -2217,7 +2221,11 @@ mod tests {
                         let content = serde_json::to_string(&suggestion).expect("serialize");
                         Json(json!({
                             "id": "chatcmpl-trigger-1",
-                            "choices": [{ "message": { "role": "assistant", "content": content } }]
+                            "model": "llama3.2-vision",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": content }
+                            }]
                         }))
                     }
                 }),
