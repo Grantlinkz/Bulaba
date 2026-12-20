@@ -445,10 +445,12 @@ impl AiRouter {
                     .transcribe_audio(
                         self.config.cloud_consent_confirmed,
                         self.credentials.as_ref(),
-                        pcm_bytes,
-                        language,
-                        idempotency_key,
-                        request_id,
+                        crate::cloud::CloudSttParams {
+                            pcm_bytes,
+                            language,
+                            idempotency_key,
+                            request_id,
+                        },
                         cancel,
                     )
                     .await

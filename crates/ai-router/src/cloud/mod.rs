@@ -276,91 +276,105 @@ impl CloudClient {
         }
     }
 
-    /// Invokes Cloud `POST /v1/audio/transcriptions` after verifying explicit consent and Keychain secret.
-    pub async fn transcribe_audio(
-        &self,
+    /// Parameters for [`CloudClient::transcribe_audio`].
+    pub fn transcribe_audio<'a>(
+        &'a self,
         consent_confirmed: bool,
-        credentials: &dyn CredentialProvider,
-        pcm_bytes: &[u8],
-        language: Option<&str>,
-        idempotency_key: &str,
-        request_id: &str,
+        credentials: &'a dyn CredentialProvider,
+        params: CloudSttParams<'a>,
         mut cancel: CancelToken,
-    ) -> Result<AudioTranscriptionResponse, DomainError> {
-        if !consent_confirmed {
-            return Err(DomainError::CloudConsentRequired);
-        }
-
-        if cancel.is_cancelled() {
-            return Err(DomainError::PortError(
-                "cloud STT cancelled before dispatch".to_string(),
-            ));
-        }
-
-        let secret = credentials
-            .get_secret(&self.config.credential_key)?
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                DomainError::PortError(format!(
-                    "cloud credential '{}' missing from OS Keychain",
-                    self.config.credential_key
-                ))
-            })?;
-
-        let url = self.endpoint("/v1/audio/transcriptions")?;
-        let wav_bytes = encode_pcm16_mono_wav(pcm_bytes, 16_000)?;
-        let file_part = multipart::Part::bytes(wav_bytes)
-            .file_name("audio.wav")
-            .mime_str("audio/wav")
-            .map_err(|err| DomainError::PortError(format!("invalid audio mime: {err}")))?;
-
-        let mut form = multipart::Form::new()
-            .part("file", file_part)
-            .text("model", self.config.stt_model.clone())
-            .text("response_format", "json");
-
-        if let Some(lang) = language {
-            form = form.text("language", lang.to_string());
-        }
-
-        tracing::info!(
-            trace_id = %request_id,
-            mode = "cloud",
-            provider = self.config.provider.as_str(),
-            stt_model = %self.config.stt_model,
-            audio_bytes = pcm_bytes.len(),
-            credential_configured = true,
-            "dispatching consented cloud audio transcription"
-        );
-
-        let builder = self
-            .http
-            .post(url)
-            .timeout(self.config.request_timeout)
-            .bearer_auth(secret)
-            .header("Idempotency-Key", idempotency_key)
-            .header("X-Request-Id", request_id)
-            .multipart(form);
-
-        let resp = tokio::select! {
-            _ = cancel.cancelled() => {
-                return Err(DomainError::PortError("cloud STT cancelled".to_string()));
+    ) -> impl std::future::Future<Output = Result<AudioTranscriptionResponse, DomainError>> + Send + 'a
+    {
+        async move {
+            let CloudSttParams {
+                pcm_bytes,
+                language,
+                idempotency_key,
+                request_id,
+            } = params;
+            if !consent_confirmed {
+                return Err(DomainError::CloudConsentRequired);
             }
-            res = builder.send() => {
-                res.map_err(|err| DomainError::PortError(format!("cloud STT request failed: {err}")))?
+
+            if cancel.is_cancelled() {
+                return Err(DomainError::PortError(
+                    "cloud STT cancelled before dispatch".to_string(),
+                ));
             }
-        };
 
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(map_http_error_with_cancel(status, resp, cancel).await);
+            let secret = credentials
+                .get_secret(&self.config.credential_key)?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    DomainError::PortError(format!(
+                        "cloud credential '{}' missing from OS Keychain",
+                        self.config.credential_key
+                    ))
+                })?;
+
+            let url = self.endpoint("/v1/audio/transcriptions")?;
+            let wav_bytes = encode_pcm16_mono_wav(pcm_bytes, 16_000)?;
+            let file_part = multipart::Part::bytes(wav_bytes)
+                .file_name("audio.wav")
+                .mime_str("audio/wav")
+                .map_err(|err| DomainError::PortError(format!("invalid audio mime: {err}")))?;
+
+            let mut form = multipart::Form::new()
+                .part("file", file_part)
+                .text("model", self.config.stt_model.clone())
+                .text("response_format", "json");
+
+            if let Some(lang) = language {
+                form = form.text("language", lang.to_string());
+            }
+
+            tracing::info!(
+                trace_id = %request_id,
+                mode = "cloud",
+                provider = self.config.provider.as_str(),
+                stt_model = %self.config.stt_model,
+                audio_bytes = pcm_bytes.len(),
+                credential_configured = true,
+                "dispatching consented cloud audio transcription"
+            );
+
+            let builder = self
+                .http
+                .post(url)
+                .timeout(self.config.request_timeout)
+                .bearer_auth(secret)
+                .header("Idempotency-Key", idempotency_key)
+                .header("X-Request-Id", request_id)
+                .multipart(form);
+
+            let resp = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(DomainError::PortError("cloud STT cancelled".to_string()));
+                }
+                res = builder.send() => {
+                    res.map_err(|err| DomainError::PortError(format!("cloud STT request failed: {err}")))?
+                }
+            };
+
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(map_http_error_with_cancel(status, resp, cancel).await);
+            }
+
+            let body = read_body_bytes_with_cancel(resp, cancel, "cloud STT").await?;
+            let parsed: ProviderAudioTranscriptionResponse = serde_json::from_slice(&body)
+                .map_err(|err| {
+                    DomainError::SchemaValidation(format!("invalid cloud STT JSON: {err}"))
+                })?;
+            Ok(parsed.into_contract(request_id, pcm_bytes.len()))
         }
-
-        let body = read_body_bytes_with_cancel(resp, cancel, "cloud STT").await?;
-        let parsed: ProviderAudioTranscriptionResponse =
-            serde_json::from_slice(&body).map_err(|err| {
-                DomainError::SchemaValidation(format!("invalid cloud STT JSON: {err}"))
-            })?;
-        Ok(parsed.into_contract(request_id, pcm_bytes.len()))
     }
+}
+
+/// Request parameters for [`CloudClient::transcribe_audio`].
+pub struct CloudSttParams<'a> {
+    pub pcm_bytes: &'a [u8],
+    pub language: Option<&'a str>,
+    pub idempotency_key: &'a str,
+    pub request_id: &'a str,
 }

@@ -954,7 +954,7 @@ mod tests {
         let mut cfg = AiRouterConfig::default();
         cfg.local.base_url = base_url;
         let router = AiRouter::new(cfg, Arc::new(StaticTestCredentials::default())).unwrap();
-        let state = AppState::with_router("target-b-no-ctx", router).unwrap();
+        let state = Arc::new(AppState::with_router("target-b-no-ctx", router).unwrap());
 
         execute_grant_capture_consent(&state, true, None).unwrap();
         let err = execute_trigger_capture(&state, None)
@@ -966,7 +966,7 @@ mod tests {
 
     #[test]
     fn consent_withdrawal_revokes_authority_even_when_media_lock_poisoned() {
-        let state = AppState::new("target-b-poison-consent").unwrap();
+        let state = Arc::new(AppState::new("target-b-poison-consent").unwrap());
         execute_grant_capture_consent(&state, true, None).unwrap();
 
         let state_for_poison = Arc::clone(&state);
