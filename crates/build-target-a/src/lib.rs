@@ -217,12 +217,20 @@ impl AppState {
 
     /// Atomically pauses capture and advances the pause epoch.
     pub fn pause_capture_on_panic(&self) {
-        let _ = self
-            .capture_pause_state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                let next_epoch = (cur >> 1).wrapping_add(1);
-                Some((next_epoch << 1) | 1)
-            });
+        let mut cur = self.capture_pause_state.load(Ordering::Acquire);
+        loop {
+            let next_epoch = (cur >> 1).wrapping_add(1);
+            let next = (next_epoch << 1) | 1;
+            match self.capture_pause_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Clears the panic capture pause only if `capture_pause_state` is still at `expected_epoch`.

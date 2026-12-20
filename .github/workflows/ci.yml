@@ -37,6 +37,24 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Setup Node.js for UI lint, typecheck & build
+        if: hashFiles('ui/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Run UI lint, TypeScript typecheck & build
+        if: hashFiles('ui/package.json') != ''
+        working-directory: ui
+        shell: pwsh
+        run: |
+          npm ci
+          npm run lint --if-present
+          npm run typecheck --if-present
+          npm run build --if-present
+
       - name: Check Rust formatting and Clippy lints
         shell: pwsh
         run: |
@@ -48,23 +66,6 @@ jobs:
           } else {
             Write-Host "Phase 0: Cargo.toml not yet created; skipping Rust lint/typecheck."
           }
-
-      - name: Setup Node.js for UI typecheck & lint
-        if: hashFiles('ui/package.json') != ''
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - name: Run UI lint and TypeScript typecheck
-        if: hashFiles('ui/package.json') != ''
-        working-directory: ui
-        shell: pwsh
-        run: |
-          npm ci
-          npm run lint --if-present
-          npm run typecheck --if-present
 
   security-and-logging-audit:
     name: Security, Symbol Isolation & Secured Logging Audit
@@ -130,6 +131,22 @@ jobs:
             exit 1
           }
           Write-Host "Secured Logging & Secret Hygiene Audit passed."
+
+      - name: Setup Node.js & Build UI Dist for Tauri
+        if: hashFiles('ui/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build UI Dist Assets
+        if: hashFiles('ui/package.json') != ''
+        working-directory: ui
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build --if-present
 
       - name: Build Target B & Run Static Binary Symbol Audit Gate
         shell: bash
@@ -240,6 +257,23 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Setup Node.js & Run UI Tests & Build
+        if: hashFiles('ui/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Run UI Test Suite & Build Dist
+        if: hashFiles('ui/package.json') != ''
+        working-directory: ui
+        shell: pwsh
+        run: |
+          npm ci
+          npm test --if-present
+          npm run build --if-present
+
       - name: Run Fast Domain & AI Contract Test Suites
         shell: pwsh
         run: |
@@ -265,19 +299,3 @@ jobs:
           } else {
             Write-Host "Phase 0: Dual-target crates not yet created; skipping target build matrix."
           }
-
-      - name: Setup Node.js & Run UI Tests
-        if: hashFiles('ui/package.json') != ''
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - name: Run UI Test Suite
-        if: hashFiles('ui/package.json') != ''
-        working-directory: ui
-        shell: pwsh
-        run: |
-          npm ci
-          npm test --if-present
