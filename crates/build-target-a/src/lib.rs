@@ -1645,6 +1645,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use crate::pipeline::run_vad_inference_cycle;
     use ai_router::{AiRouterConfig, InMemoryCredentialProvider};
     use axum::{routing::post, Json, Router};
     use core_domain::buffers::VideoFrame;
