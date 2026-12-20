@@ -140,6 +140,10 @@ jobs:
             export PATH="$LLVM_TOOLS_BIN:$PATH"
           fi
           if [ -f "Cargo.toml" ] && [ -d "crates/build-target-b" ]; then
+            if cargo tree -p build-target-b -e normal,features | grep -E '(adapters-windows|profile-a-auto-capable|Win32_UI_Input_KeyboardAndMouse)'; then
+              echo "::error::Target B dependency/feature tree includes forbidden Target A input-injection crate or feature."
+              exit 1
+            fi
             cargo build --release -p build-target-b
             if [ -f "scripts/verify-binary-symbols.sh" ]; then
               bash scripts/verify-binary-symbols.sh target/release/build-target-b.exe

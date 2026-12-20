@@ -42,6 +42,10 @@ Build Bulaba (`profile-gated-assistant`) incrementally following a spec-driven w
 Before committing code, submitting changes, or marking a task complete:
 
 1. **Formatting & Linting**: Run `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` (and UI `npm run lint` / `npm run typecheck`).
+   - **Local WSL Verification (when Rust/Cargo is installed in WSL rather than Windows)**:
+     ```powershell
+     wsl bash -lc "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+     ```
 2. **Test Suites**: Run `cargo test --workspace` (and UI `npm test`), ensuring deterministic property tests and fail-closed schema tests pass.
 3. **Security, Symbol & Secured Logging Audit**: Run `scripts/verify-binary-symbols.sh` on `build-target-b` and verify zero `println!`, `dbg!`, `console.log`, or unredacted secrets/PII in logs.
 4. **Doc API & OpenAPI Sync**: Confirm [`.ai/doc-api.md`](doc-api.md) and `api/openapi/openapi.yaml` reflect any new or modified endpoints, schemas, IPC commands, ports, or metrics.

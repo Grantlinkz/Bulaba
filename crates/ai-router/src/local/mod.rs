@@ -267,8 +267,10 @@ impl LocalClient {
         }
 
         let body = read_body_bytes_with_cancel(resp, cancel, "local STT").await?;
-        let parsed: ProviderAudioTranscriptionResponse = serde_json::from_slice(&body)
-            .map_err(|err| DomainError::SchemaValidation(format!("invalid local STT JSON: {err}")))?;
+        let parsed: ProviderAudioTranscriptionResponse =
+            serde_json::from_slice(&body).map_err(|err| {
+                DomainError::SchemaValidation(format!("invalid local STT JSON: {err}"))
+            })?;
         Ok(parsed.into_contract(request_id, pcm_bytes.len()))
     }
 }
