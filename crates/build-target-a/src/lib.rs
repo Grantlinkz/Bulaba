@@ -1268,10 +1268,9 @@ pub fn ingest_media_tick_sync(
         {
             return Ok(None);
         }
-        let mut media = state
-            .media
-            .lock()
-            .map_err(|_| DomainError::PortError("MediaPipelineState lock poisoned".to_string()))?;
+        let mut media = state.media.lock().map_err(|_| {
+            DomainError::PortError("MediaPipelineState lock poisoned".to_string())
+        })?;
         if state.is_capture_paused()
             || state.capture_generation.load(Ordering::SeqCst) != gen_expected
         {
@@ -1279,10 +1278,9 @@ pub fn ingest_media_tick_sync(
         }
         ingest_media_step(&mut media, frame, pcm_samples, now_ms)
     } else {
-        let mut media = state
-            .media
-            .lock()
-            .map_err(|_| DomainError::PortError("MediaPipelineState lock poisoned".to_string()))?;
+        let mut media = state.media.lock().map_err(|_| {
+            DomainError::PortError("MediaPipelineState lock poisoned".to_string())
+        })?;
         ingest_media_step(&mut media, frame, pcm_samples, now_ms)
     };
 
@@ -2396,8 +2394,9 @@ mod tests {
         let active_gen = state.capture_generation.load(Ordering::SeqCst);
 
         // Stale generation is discarded without inserting samples.
-        let res_stale = ingest_media_tick_sync(&state, None, &[100, -100], Some(active_gen + 1), None)
-            .expect("ingest stale");
+        let res_stale =
+            ingest_media_tick_sync(&state, None, &[100, -100], Some(active_gen + 1), None)
+                .expect("ingest stale");
         assert!(res_stale.is_none());
 
         // Valid generation succeeds while active.
